@@ -1,0 +1,107 @@
+# Design
+
+The outbox of the Leyyo platform: a message written in the transaction of the business data, sent
+by a relay after the commit. Decided by the user on 2026-12-07 (todo `outbox-1` to `outbox-6` of
+leyyo/common-mono).
+
+## 1. Why an area of its own
+
+Before this repository two outboxes lived in other areas: `@leyyo/entity` kept the events of its
+records in its own store, and `@leyyo/queue` kept jobs in a SQL table (`.outbox({ sql })`). The
+broker had none, though a publish that must follow a database write is its most common need. The
+outbox has nothing to do with records or queues: it is a table and a relay. This repository gives
+every area one engine; queue (queue-296) and entity (entity-800, last) move onto it.
+
+It is not part of leyyo/core: the core is kept small (`prd.3`) and an outbox needs a database.
+
+## 2. Not a data source
+
+An outbox opens no connection of its own: it writes into the connection of the business data and
+must use the caller's transaction there. So it is not a data source of the `dsr` rule (no
+connection pool, no `eager`, no config section of a driver, no connection health of its own). It
+is a store plugged into an area, as the store of `@leyyo/lock`, with several outboxes by name:
+
+```ts
+OutboxSql.create('orders').configure({ sql: 'main' }).attach();
+OutboxSql.create('billing').configure({ sql: 'reports', table: 'billing_outbox' }).attach();
+
+await sqls.get('main').transaction(async (tx) => {
+  await tx.execute('INSERT INTO orders ...', [...]);
+  await outboxes.get('orders').in(tx).publish('orders.order-created', order, { key: order.id });
+});
+```
+
+`outboxes.get(name)` answers `main` when no name is given. The tuning (batch, interval, attempts,
+waits, lease) is `OutboxSettings`, changeable while running; a store's setup may override it.
+
+## 3. The memory outbox
+
+An outbox without a store keeps its messages in memory and sends them after the commit: through
+`afterCommit` of a transaction of `@leyyo/sql`, at once outside a transaction. That is
+"send after commit", not an outbox: a pod that dies loses what it held. So (the user, 2026-12-07):
+
+- in `development` and `test` it runs with the developer warning `leyyo.outbox.memory`;
+- in any other environment (`deployment.environment`, `production` until stated) it refuses to
+  start unless `memory: { reason }` is given in code or `OUTBOX_MEMORY_REASON` is set, as the
+  `insecure` exception of `transportPolicy`; the exception is warned about once
+  (`leyyo.outbox.memory.exception`).
+
+`outboxes.get('main')` without an attached outbox makes a memory one, so an application can write
+to an outbox before it picks a store.
+
+## 4. Writing
+
+A message names its target and its destination: `publish(topic, data, options)` goes to a broker
+connection (`brokers.get(options.connection)`), `enqueue(queue, input, options)` to a queue
+connection. Further targets (webhook, HTTP) are defined with `outboxTargets.define(name, target)`;
+pub/sub and MQTT get none, since their messages may be lost anyway (the user, 2026-12-07).
+
+A row keeps: an id (UUID), the outbox's name, the target, the connection, the destination, the
+payload as JSON (with `key`, `dataVersion`, `headers`), the correlation id of the call that wrote
+it, an `order_key` (the message's `key` when it has one), the time it was written by the
+database's clock, and the relay's bookkeeping (`attempts`, `retry_at`, `parked_at`, `failure`,
+`claimed_by`, `claimed_until`).
+
+## 5. The relay
+
+One engine, from the relays of queue and entity:
+
+- Every pod may run a relay; a relay claims a message before it sends it (`claimed_by`,
+  `claimed_until`, held for `leaseMs`), with a conditional update, so two relays never send one
+  message at once. No leader is elected.
+- The order: messages go oldest first. A message with an `order_key` never goes while an older
+  message of the same key is unsent (waiting, failed or parked), so the messages of one record keep
+  their order; messages without a key pass each other.
+- An unavailable target (`ServiceUnavailableError`, 503) stops the round and gives the claim back;
+  nothing is counted. Any other failure counts an attempt and waits (`retryMs`, doubled up to
+  5 minutes through `retryTool`); after `maxAttempts` the message is parked and logged as an error.
+  A `DeveloperError` parks it at the first failure, since a retry would not fix it (the user,
+  2026-12-07).
+- A round never looks at the stop signal between a send and its delete (the duplicate send fixed in
+  queue-mono on 2026-12-07); a message claimed but not sent is given back on a stop.
+- Delivery is at least once. The message's id travels as the `event-id` header, so a consumer drops
+  a second copy.
+- Leases are counted by the database's clock where the store has one, so clocks of pods that differ
+  change nothing.
+- A message is sent in a context of the correlation id that wrote it.
+
+`OutboxHost` starts the relays once the start succeeded (`activationOutcome` of the serve hook)
+and stops them at drain, within the drain's budget.
+
+## 6. Stores
+
+`OutboxStore` is the contract (claim, delete, release, fail, stats, the schema step);
+`outboxStoreSuite` of `@leyyo/outbox-testing/suite` checks it, on every store. Drivers:
+
+- `@leyyo/outbox-sql` on a connection of leyyo/sql-mono: PostgreSQL, MySQL, SQLite (the dialects of
+  queue-mono's outbox), the table made by the schema step `outbox` (`leyyo run core.schema`) or at
+  start where `OUTBOX_SCHEMA_ON_START` / `SCHEMA_ON_START` says so.
+- `@leyyo/outbox-document` on leyyo/document-mono (outbox-5), in the write's transaction.
+- leyyo/entity-mono implements the contract on its own store (outbox-6, entity-800).
+
+## 7. Observability
+
+Metrics through `metricFactory`: `outbox_messages_total` by outbox, target and outcome (`sent`,
+`failed`, `parked`), and `outbox_backlog` (a gauge set at the health check). A non-critical health
+check per outbox (`outbox-<name>`) reads the backlog and the parked count; parked messages make it
+`DOWN`, so the service turns `DEGRADED` and an operator looks.

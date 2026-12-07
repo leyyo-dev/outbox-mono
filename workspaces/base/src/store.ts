@@ -1,0 +1,86 @@
+/**
+ * The transaction a message is written in: what the store of the outbox takes (a transaction of
+ * `@leyyo/sql` for `@leyyo/outbox-sql`). The outbox passes it to its store as it is; each store
+ * says which it takes and refuses another.
+ */
+export type OutboxTransaction = object;
+
+/** A message as the outbox hands it to its store to write. */
+export interface OutboxDraft {
+  /** A UUID; sent as the `event-id` header, so a consumer drops a second copy. */
+  readonly id: string;
+  /** The name of the target (`broker`, `queue`, or one of `outboxTargets.define`). */
+  readonly target: string;
+  /** The connection of the target (`brokers.get(connection)`); `main` by default. */
+  readonly connection: string;
+  /** Where the target sends it: a topic, a queue. */
+  readonly destination: string;
+  /** What the target sends, as JSON. */
+  readonly payload: string;
+  /**
+   * The order key: a message with one never goes while an older message of the same key is
+   * unsent. The message's `key` when it has one.
+   */
+  readonly orderKey: string | undefined;
+  /** The correlation id of the call that wrote it; the relay sends it in a context of this id. */
+  readonly correlationId: string | undefined;
+}
+
+/** A message a relay claimed: the draft and its failures so far. */
+export interface OutboxRow extends OutboxDraft {
+  /** The failures before this try. */
+  readonly attempts: number;
+}
+
+/** How many messages wait in an outbox. */
+export interface OutboxStats {
+  /** Messages not parked: due, waiting for a retry or claimed. */
+  readonly backlog: number;
+  /** Messages parked after their last try; an operator sends them again. */
+  readonly parked: number;
+}
+
+/**
+ * Where the messages of one outbox wait. Drivers implement it: `@leyyo/outbox-sql`, the memory
+ * store of this package, a store of another area (leyyo/entity-mono). Every method is scoped to
+ * the outbox the store was made for; several outboxes may share one table.
+ *
+ * Claims are atomic per message, also across pods: of many relays that claim a message at the
+ * same moment, one gets it. Leases are counted by the store's clock where it has one.
+ */
+export interface OutboxStore {
+  /** For logs: `memory`, `sql:main`. */
+  readonly name: string;
+  /** Resolves what the store is plugged into and checks it; called once, before the first use. */
+  open(): Promise<void>;
+  /** What the schema step `outbox` would make: one line per table or collection. */
+  planSchema?(): Promise<readonly string[]>;
+  /** Makes the table or collection when it is missing; may run again and on several pods. */
+  applySchema?(): Promise<void>;
+  /**
+   * Writes messages in the caller's transaction (`undefined`: outside one, where the store allows
+   * it), so they are committed or rolled back with the caller's data.
+   */
+  write(tx: OutboxTransaction | undefined, drafts: readonly OutboxDraft[]): Promise<void>;
+  /**
+   * Claims up to `limit` messages that are due, oldest first, for `owner` and `leaseMs`: not
+   * parked, past their retry time, not held by a lease that runs, and with no older unsent message
+   * of their order key.
+   */
+  claim(owner: string, limit: number, leaseMs: number): Promise<readonly OutboxRow[]>;
+  /** Deletes a sent message while `owner` holds it; `false` when it no longer does. */
+  delete(id: string, owner: string): Promise<boolean>;
+  /** Gives a claim back, so any relay takes the message next round. */
+  release(id: string, owner: string): Promise<void>;
+  /**
+   * Counts a failure while `owner` holds the message: it waits `retryAfterMs` before the next try,
+   * or is parked when `retryAfterMs` is `undefined`. `failure` is the error's class name.
+   */
+  fail(
+    id: string,
+    owner: string,
+    failure: { readonly attempts: number; readonly name: string; readonly retryAfterMs?: number },
+  ): Promise<void>;
+  /** How many messages wait. */
+  stats(): Promise<OutboxStats>;
+}

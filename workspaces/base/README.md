@@ -1,0 +1,131 @@
+<!-- prettier-ignore-start -->
+<!-- banner:start -->
+```text
+                       ░██   ░██
+                       ░██   ░██
+ ░███████ ░██    ░██░████████░████████  ░███████░██    ░██
+░██    ░██░██    ░██   ░██   ░██    ░██░██    ░██░██  ░██
+░██    ░██░██    ░██   ░██   ░██    ░██░██    ░██ ░█████
+░██    ░██░██   ░███   ░██   ░███   ░██░██    ░██░██  ░██
+ ░███████  ░█████░██    ░████░██░█████  ░███████░██    ░██
+```
+<!-- banner:end -->
+<!-- prettier-ignore-end -->
+
+🟩 leyyo
+🟩 outbox
+🟩 transactional-outbox
+🟩 relay
+🟩 experimental
+
+🟦 typescript
+
+🟥 x-be-component
+🟥 x-mr-child
+
+Stability: experimental, no stability promise yet.
+
+# @leyyo/outbox
+
+A message written in the same transaction as the business data, and sent by a relay after the
+commit: to a broker (`@leyyo/broker`), a queue (`@leyyo/queue`) or a target of the application's
+own. A rolled-back transaction sends nothing; a committed one is sent even when the pod dies right
+after the commit, because the message waits in the store. The application attaches the store:
+`@leyyo/outbox-sql` on PostgreSQL, MySQL or SQLite.
+
+```bash
+npm install @leyyo/core @leyyo/outbox @leyyo/outbox-sql @leyyo/sql @leyyo/sql-postgres
+```
+
+## Use
+
+```ts
+import { outboxes } from '@leyyo/outbox';
+import { OutboxSql } from '@leyyo/outbox-sql';
+import { sqls } from '@leyyo/sql';
+
+OutboxSql.create().configure({ sql: 'main' }).attach(); // once, in the setup: the outbox `main`
+
+await sqls.get('main').transaction(async (tx) => {
+  await tx.execute('INSERT INTO orders (id, total) VALUES ($1, $2)', [id, total]);
+  await outboxes.get().in(tx).publish('orders.order-created', { id, total }, { key: id }); // sent after the commit
+  await outboxes
+    .get()
+    .in(tx)
+    .enqueue('billing.send-invoice', { data: { orderId: id } });
+});
+```
+
+`OutboxHost` puts the outboxes into the lifecycle: it opens the stores in the start (a store that
+cannot open fails it), starts the relays once the start succeeded, and stops them at drain.
+
+| Method of `in(tx)`                               | What it writes                                                   |
+| ------------------------------------------------ | ---------------------------------------------------------------- |
+| `publish(topic, data, { connection, key, ... })` | a message for `brokers.get(connection).publish(topic, ...)`      |
+| `enqueue(queue, { data, ... }, { orderKey })`    | a job for `queues.get(connection).add(queue, ...)`               |
+| `send(target, destination, payload, options)`    | a message for a target of `outboxTargets.define(name, { send })` |
+
+Each answers the message's id; it travels as the `event-id` header, so a consumer drops a second
+copy (delivery is at least once).
+
+## Several outboxes
+
+An outbox has a name (kebab-case); `main` is the default. Attach one per database or per kind of
+work, and write with `outboxes.get('billing').in(tx)`:
+
+```ts
+OutboxSql.create('billing').configure({ sql: 'billing', batchSize: 50, maxAttempts: 5 }).attach();
+```
+
+## The relay
+
+- Every pod runs a relay for every outbox; a relay claims a message before sending it, so two pods
+  never send one message at once. No leader is elected.
+- Messages go oldest first. A message with an order key (the `key` of `publish`, the `orderKey` of
+  `enqueue` and `send`) waits while an older message of its key is unsent, parked ones included.
+- A target that answers `ServiceUnavailableError` (503) stops the round and gives the claims back;
+  nothing is counted. Any other failure waits `retryMs`, doubled up to 5 minutes, and parks the
+  message after `maxAttempts`. A `DeveloperError` (a mistake in the code or its setup, such as an invalid
+  queue name) parks it at the first failure, since a retry would not fix it.
+- A message is sent in the correlation id of the call that wrote it.
+- `outbox.runOnce()` sends one batch by hand; `outbox.tick(deadline)` sends batches for a platform
+  cron.
+
+## The memory outbox
+
+Without an attached store, `outboxes.get()` makes a memory outbox: it keeps the messages in the
+process and sends them after the commit (`afterCommit` of a `@leyyo/sql` transaction, at once
+without one). A pod that dies loses what it held, so:
+
+- in `development` and `test` it runs with the developer warning `leyyo.outbox.memory`;
+- elsewhere the start fails with `leyyo.outbox.memory-refused`, unless `memory: { reason }` is
+  given to `attachMemory` or `OUTBOX_MEMORY_REASON` is set; then it warns once
+  (`leyyo.outbox.memory.exception`).
+
+## Observability
+
+- `outbox_messages_total{outbox, target, outcome}` (`sent`, `failed`, `parked`) and the
+  gauge `outbox_backlog{outbox}`.
+- A health check `outbox-<name>` per outbox, not critical: `DOWN` while it holds parked messages.
+
+## Errors
+
+Developer errors: `leyyo.outbox.unknown`, `leyyo.outbox.invalid-name`, `leyyo.outbox.name-taken`,
+`leyyo.outbox.target-taken`, `leyyo.outbox.target-unknown`, `leyyo.outbox.memory-refused`,
+`leyyo.outbox.memory-without-commit` (a memory outbox given a transaction it cannot follow).
+
+## Config and settings
+
+| Key                                       | Default                   | What it does                                  |
+| ----------------------------------------- | ------------------------- | --------------------------------------------- |
+| `OUTBOX_SCHEMA_ON_START`                  | `SCHEMA_ON_START` of core | makes the tables at the start                 |
+| `OUTBOX_MEMORY_REASON`                    |                           | lets memory outboxes run outside dev and test |
+| `leyyo.outbox.OutboxSettings.batchSize`   | `100`                     | messages a relay claims per round             |
+| `leyyo.outbox.OutboxSettings.intervalMs`  | `1000`                    | the wait between rounds when nothing was due  |
+| `leyyo.outbox.OutboxSettings.maxAttempts` | `10`                      | failures before a message is parked           |
+| `leyyo.outbox.OutboxSettings.retryMs`     | `1000`                    | the first wait after a failure                |
+| `leyyo.outbox.OutboxSettings.leaseMs`     | `60000`                   | how long a claim holds                        |
+
+The options of `attach` (`batchSize`, `intervalMs`, ...) override the settings for one outbox.
+
+The schema step `outbox` (`leyyo run core.schema`) makes the tables of every outbox.

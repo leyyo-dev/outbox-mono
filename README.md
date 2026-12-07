@@ -1,0 +1,61 @@
+<!-- prettier-ignore-start -->
+<!-- banner:start -->
+```text
+                       ░██   ░██
+                       ░██   ░██
+ ░███████ ░██    ░██░████████░████████  ░███████░██    ░██
+░██    ░██░██    ░██   ░██   ░██    ░██░██    ░██░██  ░██
+░██    ░██░██    ░██   ░██   ░██    ░██░██    ░██ ░█████
+░██    ░██░██   ░███   ░██   ░███   ░██░██    ░██░██  ░██
+ ░███████  ░█████░██    ░████░██░█████  ░███████░██    ░██
+
+░█████████████  ░███████ ░████████  ░███████
+░██   ░██   ░██░██    ░██░██    ░██░██    ░██
+░██   ░██   ░██░██    ░██░██    ░██░██    ░██
+░██   ░██   ░██░██    ░██░██    ░██░██    ░██
+░██   ░██   ░██ ░███████ ░██    ░██ ░███████
+```
+<!-- banner:end -->
+<!-- prettier-ignore-end -->
+
+<!-- prettier-ignore-start -->
+<!-- banner:start -->
+```text
+                       ░██   ░██
+                       ░██   ░██
+ ░███████ ░██    ░██░████████░████████  ░███████░██    ░██
+░██    ░██░██    ░██   ░██   ░██    ░██░██    ░██░██  ░██
+░██    ░██░██    ░██   ░██   ░██    ░██░██    ░██ ░█████
+░██    ░██░██   ░███   ░██   ░███   ░██░██    ░██░██  ░██
+ ░███████  ░█████░██    ░████░██░█████  ░███████░██    ░██
+
+░█████████████  ░███████ ░████████  ░███████
+░██   ░██   ░██░██    ░██░██    ░██░██    ░██
+░██   ░██   ░██░██    ░██░██    ░██░██    ░██
+░██   ░██   ░██░██    ░██░██    ░██░██    ░██
+░██   ░██   ░██ ░███████ ░██    ░██ ░███████
+```
+<!-- banner:end -->
+<!-- prettier-ignore-end -->
+
+# @leyyo/outbox-mono
+
+The outbox of the Leyyo platform: a message written in the transaction of the business data, sent to a broker, a queue or another target after the commit
+
+Workspaces (each versions on its own; all experimental, 0.x):
+
+- `workspaces/base`: `@leyyo/outbox`, the base package: `outboxes`, the relay, the targets (broker,
+  queue), the memory outbox and the store contract (`x-be-component`).
+- `workspaces/testing`: `@leyyo/outbox-testing`, the shared store tests on Vitest
+  (`outboxStoreSuite`), a dev dependency of tests only (`x-be-component`).
+- `workspaces/sql`: `@leyyo/outbox-sql`, the store on a connection of `@leyyo/sql`: PostgreSQL,
+  MySQL, SQLite (`x-be-component`).
+
+The design is in [docs/design.md](docs/design.md).
+
+## Commands
+
+- `npm run check`: types, lint, format, unused code (knip) and tests; it must pass before a commit.
+- `npm run fix`: formats and fixes what lint can.
+- `leyyo commit "<message>"`, `leyyo publish`: the global leyyo CLI (`npm i -g @leyyo/cli-runner`).
+- `leyyo generate <kind> <Name>` (`leyyo g`): new files of the leyyo kinds; `leyyo generate help`.

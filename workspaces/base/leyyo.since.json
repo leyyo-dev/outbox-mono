@@ -1,0 +1,12 @@
+{
+  "leyyo.outbox.OutboxMemoryConfig": "2.0.0",
+  "leyyo.outbox.OutboxMemoryConfig.reason": "2.0.0",
+  "leyyo.outbox.OutboxSchemaConfig": "2.0.0",
+  "leyyo.outbox.OutboxSchemaConfig.onStart": "2.0.0",
+  "leyyo.outbox.OutboxSettings": "2.0.0",
+  "leyyo.outbox.OutboxSettings.batchSize": "2.0.0",
+  "leyyo.outbox.OutboxSettings.intervalMs": "2.0.0",
+  "leyyo.outbox.OutboxSettings.leaseMs": "2.0.0",
+  "leyyo.outbox.OutboxSettings.maxAttempts": "2.0.0",
+  "leyyo.outbox.OutboxSettings.retryMs": "2.0.0"
+}

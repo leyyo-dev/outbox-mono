@@ -1,0 +1,73 @@
+<!-- prettier-ignore-start -->
+<!-- banner:start -->
+```text
+                       ░██   ░██
+                       ░██   ░██
+ ░███████ ░██    ░██░████████░████████  ░███████░██    ░██
+░██    ░██░██    ░██   ░██   ░██    ░██░██    ░██░██  ░██
+░██    ░██░██    ░██   ░██   ░██    ░██░██    ░██ ░█████
+░██    ░██░██   ░███   ░██   ░███   ░██░██    ░██░██  ░██
+ ░███████  ░█████░██    ░████░██░█████  ░███████░██    ░██
+
+   ░██                        ░██   ░██
+   ░██                        ░██
+░████████░███████  ░███████░████████░██░████████  ░████████
+   ░██  ░██    ░██░██         ░██   ░██░██    ░██░██    ░██
+   ░██  ░█████████ ░███████   ░██   ░██░██    ░██░██    ░██
+   ░██  ░██              ░██  ░██   ░██░██    ░██░██   ░███
+    ░████░███████  ░███████    ░████░██░██    ░██ ░█████░██
+                                                        ░██
+                                                  ░███████
+```
+<!-- banner:end -->
+<!-- prettier-ignore-end -->
+
+🟩 leyyo
+🟩 outbox
+🟩 testing
+🟩 experimental
+
+🟦 typescript
+
+🟥 x-be-component
+🟥 x-mr-child
+
+Stability: experimental, no stability promise yet.
+
+# @leyyo/outbox-testing
+
+The shared tests of the outbox stores, on Vitest: every `OutboxStore` (of this repository or of
+another one, such as an entity store) runs them, so all stores keep one contract. A dev dependency
+of tests, never of production code.
+
+```bash
+npm install --save-dev @leyyo/outbox-testing
+```
+
+## Use
+
+```ts
+import { outboxStoreSuite } from '@leyyo/outbox-testing/suite';
+
+outboxStoreSuite('my-store', async () => {
+  const store = await openEmptyStore(); // a store with no messages, for one test
+  return { store, inTransaction: (work) => db.transaction((tx) => work(tx)) };
+});
+```
+
+`open` is called once per test and answers an empty store; `inTransaction` (optional) runs the
+writes of the suite in a committed transaction of the store's database. The suite checks:
+
+| Test       | What it checks                                                                 |
+| ---------- | ------------------------------------------------------------------------------ |
+| outbox-t27 | a written message is claimed once, with every field it was written with        |
+| outbox-t28 | messages are claimed oldest first, up to the limit                             |
+| outbox-t29 | only the holder of a claim deletes the message                                 |
+| outbox-t30 | only the holder releases a claim; a released message is claimed again at once  |
+| outbox-t31 | a failed message waits for its retry, with its attempts counted                |
+| outbox-t32 | a parked message is never claimed and counts as parked                         |
+| outbox-t33 | a message waits while an older one of its order key is unsent, parked included |
+| outbox-t34 | the next message of a key goes once the older one was sent                     |
+| outbox-t35 | of many relays claiming at once, each message goes to exactly one              |
+
+`outboxDraft(fields)` of `@leyyo/outbox-testing` makes a message to write in a test.

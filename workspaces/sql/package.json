@@ -1,0 +1,78 @@
+{
+  "name": "@leyyo/outbox-sql",
+  "version": "0.1.0",
+  "description": "The outbox of the Leyyo platform on a SQL connection of @leyyo/sql: PostgreSQL, MySQL and SQLite, written in the caller's transaction",
+  "keywords": [
+    "leyyo",
+    "outbox",
+    "sql",
+    "postgres",
+    "mysql",
+    "sqlite",
+    "experimental",
+    "typescript",
+    "x-be-component",
+    "x-mr-child"
+  ],
+  "homepage": "https://github.com/leyyo-dev/outbox-mono#readme",
+  "bugs": {
+    "url": "https://github.com/leyyo-dev/outbox-mono/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leyyo-dev/outbox-mono.git",
+    "directory": "workspaces/sql"
+  },
+  "license": "ISC",
+  "author": {
+    "name": "Mustafa Yelmer"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "@leyyo/outbox-mono": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "rimraf dist && tsc -p tsconfig.build.json && node -e \"const fs=require('node:fs');fs.existsSync('src/assets')&&fs.cpSync('src/assets','dist/assets',{recursive:true})\" && leyyo-build manifest",
+    "test": "vitest run",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --check .",
+    "format:fix": "prettier --write .",
+    "test:fix": "vitest run --update",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "check": "npm run x:type && npm run lint && npm run format && npm run test",
+    "fix": "npm run format:fix && npm run lint:fix",
+    "clean": "rimraf dist",
+    "clean:all": "rimraf dist",
+    "x:type": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@leyyo/core": "^2.0.168",
+    "@leyyo/outbox": "^0.1.0",
+    "@leyyo/sql": "^2.0.38"
+  },
+  "devDependencies": {
+    "@leyyo/broker": "^2.0.67",
+    "@leyyo/core": "^2.0.168",
+    "@leyyo/outbox": "*",
+    "@leyyo/outbox-testing": "*",
+    "@leyyo/sql": "^2.0.38",
+    "@leyyo/sql-mysql": "^2.0.27",
+    "@leyyo/sql-postgres": "^2.0.31",
+    "@leyyo/sql-sqlite": "^2.0.26",
+    "@leyyo/test": "^2.0.36",
+    "@leyyo/util-retry": "^2.0.13"
+  }
+}
