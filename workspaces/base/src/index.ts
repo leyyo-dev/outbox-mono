@@ -2,6 +2,7 @@ import './guard.ts';
 
 export { OutboxMemoryConfig } from './config/outbox-memory.config.ts';
 export { OutboxSchemaConfig } from './config/outbox-schema.config.ts';
+export type { OutboxHook, OutboxParked, OutboxStarted, OutboxStopped } from './hooks.ts';
 export { OutboxHost } from './host.ts';
 export { memoryOutboxStore } from './memory-store.ts';
 export { outboxMetrics, type OutboxMetrics } from './metrics.ts';

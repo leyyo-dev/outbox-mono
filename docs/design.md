@@ -129,3 +129,12 @@ Metrics through `metricFactory`: `outbox_messages_total` by outbox, target and o
 `failed`, `parked`), and `outbox_backlog` (a gauge set at the health check). A non-critical health
 check per outbox (`outbox-<name>`) reads the backlog and the parked count; parked messages make it
 `DOWN`, so the service turns `DEGRADED` and an operator looks.
+
+Hooks (outbox-1, 2026-12-07; `docs/hooks.md` of leyyo/common-mono): `outboxes.hook(h)` takes an
+`OutboxHook` or a transport (`outbox.started`, `outbox.stopped`, `outbox.parked`). A relay tells
+when it starts (its store and its tuning) and stops, and a message tells when it is parked (its
+id, target, connection, destination, attempts and the error's class name; never its payload).
+The todo asked for hooks before a message is written and after it is sent; they were left out on
+purpose: the hooks of leyyo carry metadata and changes, never traffic that grows with the work,
+and never the values of the work. What is written and sent is counted by `outbox_messages_total`;
+a check of every message before it is written belongs in the caller's code, in its transaction.

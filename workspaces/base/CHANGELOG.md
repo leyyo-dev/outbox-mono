@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.2 (2026-12-07)
+
+Add the outbox hooks: a relay started or stopped, a message parked
+
 ## 2.0.1 (2026-12-07)
 
 Add the webhook and HTTP targets of the outbox and park messages a target refuses

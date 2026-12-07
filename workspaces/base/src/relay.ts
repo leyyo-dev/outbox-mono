@@ -10,6 +10,7 @@ import {
   timeLimits,
 } from '@leyyo/core';
 import { retryTool } from '@leyyo/util-retry';
+import { outboxHooks, type OutboxParked, type OutboxStarted, type OutboxStopped } from './hooks.ts';
 import { outboxMetrics } from './metrics.ts';
 import { OutboxSettings } from './outbox.settings.ts';
 import type { OutboxRow, OutboxStore } from './store.ts';
@@ -61,6 +62,8 @@ export class OutboxRelay {
   private _wake: (() => void) | undefined;
   /** A wake that came while no wait ran (during a round): the next wait is skipped. */
   private _isWoken = false;
+  /** When the loop started (`start`), for the `stopped` hook. */
+  private _startedAtMs: number | undefined;
 
   constructor(
     private readonly _outbox: string,
@@ -132,6 +135,8 @@ export class OutboxRelay {
     this._isStopping = false;
     const controller = new AbortController();
     this._roundAbort = controller;
+    this._startedAtMs = Date.now();
+    this._emitStarted();
     this._running = this._loop(controller.signal)
       .catch((e: unknown) => {
         log.error('the outbox relay stopped with an error', BaseError.cast(e), {
@@ -155,6 +160,7 @@ export class OutboxRelay {
     if (running === undefined) {
       return;
     }
+    this._emitStopped();
     if (timeoutMs !== undefined && (await timeLimits.outlasts(running, timeoutMs))) {
       this._roundAbort?.abort();
       log.warn('an outbox round did not stop in time', { outbox: this._outbox, timeoutMs });
@@ -287,6 +293,7 @@ export class OutboxRelay {
       attempts,
     };
     if (isParked) {
+      this._emitParked(row, attempts, name);
       outboxMetrics.finished(this._outbox, row.target, 'parked');
       log.error('an outbox message failed too often and is parked', BaseError.cast(error), params);
     } else {
@@ -307,6 +314,48 @@ export class OutboxRelay {
       status < 500 &&
       !PASSING_CLIENT_STATUSES.has(status)
     );
+  }
+
+  private _emitStarted(): void {
+    outboxHooks.set.$leyyo.emit('started', (): OutboxStarted => ({
+      ...outboxHooks.source(),
+      outbox: this._outbox,
+      store: this._store.name,
+      settings: {
+        batchSize: this._batchSize(),
+        intervalMs: Math.max(0, this._options.intervalMs ?? this._settings().intervalMs),
+        maxAttempts: Math.max(1, this._options.maxAttempts ?? this._settings().maxAttempts),
+        retryMs: Math.max(0, this._options.retryMs ?? this._settings().retryMs),
+        leaseMs: this._leaseMs(),
+      },
+      startedAt: new Date(this._startedAtMs ?? Date.now()).toISOString(),
+    }));
+  }
+
+  private _emitStopped(): void {
+    const now = Date.now();
+    const startedAtMs = this._startedAtMs ?? now;
+    this._startedAtMs = undefined;
+    outboxHooks.set.$leyyo.emit('stopped', (): OutboxStopped => ({
+      ...outboxHooks.source(),
+      outbox: this._outbox,
+      stoppedAt: new Date(now).toISOString(),
+      runMs: now - startedAtMs,
+    }));
+  }
+
+  private _emitParked(row: OutboxRow, attempts: number, error: string): void {
+    outboxHooks.set.$leyyo.emit('parked', (): OutboxParked => ({
+      ...outboxHooks.source(),
+      outbox: this._outbox,
+      id: row.id,
+      target: row.target,
+      connection: row.connection,
+      destination: row.destination,
+      attempts,
+      error,
+      parkedAt: new Date().toISOString(),
+    }));
   }
 
   private _batchSize(): number {

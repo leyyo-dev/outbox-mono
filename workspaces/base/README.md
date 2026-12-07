@@ -140,6 +140,22 @@ without one). A pod that dies loses what it held, so:
   gauge `outbox_backlog{outbox}`.
 - A health check `outbox-<name>` per outbox, not critical: `DOWN` while it holds parked messages.
 
+### Hooks
+
+```ts
+outboxes.hook({
+  started: (e) => registry.outboxStarted(e), // { outbox, store, settings, service, pod, startedAt }
+  stopped: (e) => registry.outboxStopped(e), // { outbox, runMs, stoppedAt, ... }
+  parked: (e) => alerts.raise(e), // { outbox, id, target, connection, destination, attempts, error, ... }
+});
+outboxes.hook(httpHookTransport({ ... })); // or a transport: outbox.started, outbox.stopped, outbox.parked
+```
+
+- A hook runs after the work, is not awaited by it, and a hook that throws is logged and dropped:
+  it never stops a relay (outbox-t48).
+- There is no hook per message written or sent: that is traffic, counted by
+  `outbox_messages_total`. A parked event names the message, never its payload (outbox-t47).
+
 ## Errors
 
 Developer errors: `leyyo.outbox.unknown`, `leyyo.outbox.invalid-name`, `leyyo.outbox.name-taken`,

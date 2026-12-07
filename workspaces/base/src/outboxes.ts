@@ -6,12 +6,15 @@ import {
   DeveloperError,
   developerWarnings,
   healthChecks,
+  type HookAddOptions,
+  type HookTransport,
   logger,
   schemaSteps,
   testResets,
 } from '@leyyo/core';
 import { OutboxMemoryConfig } from './config/outbox-memory.config.ts';
 import { OutboxSchemaConfig } from './config/outbox-schema.config.ts';
+import { outboxHooks, type OutboxHook } from './hooks.ts';
 import { memoryOutboxStore } from './memory-store.ts';
 import { outboxMetrics } from './metrics.ts';
 import { type OutboxWriter, OutboxWriterImpl } from './outbox-writer.ts';
@@ -88,6 +91,14 @@ export interface Outboxes {
   start(): Promise<void>;
   /** Stops the relays, each within `timeoutMs`. `OutboxHost` calls it at drain. */
   stop(timeoutMs?: number): Promise<void>;
+  /**
+   * Attaches a hook (`OutboxHook`: a relay started or stopped, a message parked) or a transport,
+   * which sends them on `outbox.started`, `outbox.stopped` and `outbox.parked`. Only the
+   * application attaches (`docs/hooks.md` of leyyo/common-mono).
+   * @throws {DeveloperError} `leyyo.core.pool.attach-in-construction`,
+   * `leyyo.core.pool.attach-from-package`.
+   */
+  hook(hook: OutboxHook | HookTransport, options?: HookAddOptions): void;
   /** What the schema step `outbox` would make, for every store. */
   planSchema(): Promise<readonly string[]>;
   /** Makes the tables of every store. */
@@ -198,6 +209,10 @@ class OutboxesImpl implements Outboxes {
   async stop(timeoutMs?: number): Promise<void> {
     this._isStarted = false;
     await Promise.all([...this._outboxes.values()].map((o) => o.relay.stop(timeoutMs)));
+  }
+
+  hook(hook: OutboxHook | HookTransport, options?: HookAddOptions): void {
+    outboxHooks.set.add(hook, options);
   }
 
   async planSchema(): Promise<readonly string[]> {
