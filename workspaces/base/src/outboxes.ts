@@ -73,7 +73,7 @@ export interface OutboxWriter {
    */
   enqueue(
     queue: string,
-    input: { readonly data: unknown } & Readonly<Record<string, unknown>>,
+    input: { readonly data: unknown; readonly headers?: Readonly<Record<string, string>> },
     options?: OutboxEnqueueOptions,
   ): Promise<string>;
   /**
@@ -112,7 +112,9 @@ export interface Outboxes {
   /**
    * The outbox of a name (`main` by default). Without an attached `main`, a memory outbox is
    * made for it (design section 3).
-   * @throws {DeveloperError} `leyyo.outbox.unknown` for another name never attached.
+   * @throws {DeveloperError} `leyyo.outbox.unknown` for another name never attached;
+   * `leyyo.outbox.memory-refused` when the memory `main` is made after the start outside
+   * `development` and `test` without a reason, so the write that asked for it fails.
    */
   get(name?: string): Outbox;
   /** The outbox of a name, or `undefined`; makes none. */
@@ -207,7 +209,7 @@ class OutboxWriterImpl implements OutboxWriter {
 
   enqueue(
     queue: string,
-    input: { readonly data: unknown } & Readonly<Record<string, unknown>>,
+    input: { readonly data: unknown; readonly headers?: Readonly<Record<string, string>> },
     options: OutboxEnqueueOptions = {},
   ): Promise<string> {
     return this._write('queue', queue, { input }, options);
@@ -247,6 +249,8 @@ class OutboxWriterImpl implements OutboxWriter {
 class OutboxesImpl implements Outboxes {
   private readonly _outboxes = new Map<string, OutboxImpl>();
   private _isStarted = false;
+  /** Set by the first `open`: a memory outbox made since is checked when it is made. */
+  private _isOpened = false;
   private readonly _opened = new WeakSet<OutboxImpl>();
 
   get names(): readonly string[] {
@@ -284,6 +288,7 @@ class OutboxesImpl implements Outboxes {
   }
 
   async open(): Promise<void> {
+    this._isOpened = true;
     const isOnStart = schemaSteps.isOnStart(config.get(OutboxSchemaConfig).onStart);
     for (const outbox of this._outboxes.values()) {
       if (!this._opened.has(outbox)) {
@@ -328,6 +333,7 @@ class OutboxesImpl implements Outboxes {
     }
     this._outboxes.clear();
     this._isStarted = false;
+    this._isOpened = false;
   }
 
   private _add(
@@ -358,12 +364,17 @@ class OutboxesImpl implements Outboxes {
       );
     }
     const outbox = new OutboxImpl(name, store, options, isMemory);
+    if (this._isOpened && isMemory) {
+      // Made after the stores opened (a memory `main` made by its first write): checked here, so a
+      // refused one fails the write that made it, never keeps a message it would not send.
+      this._checkMemory(outbox);
+    }
     this._outboxes.set(name, outbox);
     this._registerHealth(outbox);
     if (this._isStarted) {
-      // Attached after the start (a memory `main` made by its first use): opened and started now.
+      // Attached after the start: opened and started now.
       backgroundWork.defer(
-        this._open(outbox, false)
+        this._open(outbox, false, true)
           .then(() => {
             outbox.relay.start();
           })
@@ -377,9 +388,12 @@ class OutboxesImpl implements Outboxes {
     return outbox;
   }
 
-  /** Opens the store of an outbox; a memory outbox is checked against the environment first. */
-  private async _open(outbox: OutboxImpl, isOnStart: boolean): Promise<void> {
-    if (outbox.isMemory) {
+  /**
+   * Opens the store of an outbox; a memory outbox is checked against the environment first, unless
+   * `isChecked` says it was when it was made.
+   */
+  private async _open(outbox: OutboxImpl, isOnStart: boolean, isChecked = false): Promise<void> {
+    if (outbox.isMemory && !isChecked) {
       this._checkMemory(outbox);
     } else if (isOnStart) {
       await outbox.store.applySchema?.();

@@ -25,14 +25,14 @@
 🟩 leyyo
 🟩 outbox
 🟩 testing
-🟩 experimental
+🟩 stable
 
 🟦 typescript
 
 🟥 x-be-component
 🟥 x-mr-child
 
-Stability: experimental, no stability promise yet.
+Stability: stable — follows semantic versioning from 1.0.
 
 # @leyyo/outbox-testing
 

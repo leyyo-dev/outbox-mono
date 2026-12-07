@@ -42,7 +42,7 @@
 
 The outbox of the Leyyo platform: a message written in the transaction of the business data, sent to a broker, a queue or another target after the commit
 
-Workspaces (each versions on its own; all experimental, 0.x):
+Workspaces (each versions on its own; base and testing stable, the SQL store an experimental driver):
 
 - `workspaces/base`: `@leyyo/outbox`, the base package: `outboxes`, the relay, the targets (broker,
   queue), the memory outbox and the store contract (`x-be-component`).

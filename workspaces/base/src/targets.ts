@@ -57,7 +57,7 @@ interface BrokerPayload {
 
 /** The payload of a queue job, as `enqueue` of an outbox writes it. */
 interface QueuePayload {
-  readonly input: { readonly data: unknown } & Readonly<Record<string, unknown>>;
+  readonly input: { readonly data: unknown; readonly headers?: Readonly<Record<string, string>> };
 }
 
 /** Publishes to a broker connection of `@leyyo/broker`, loaded with the first message. */
@@ -77,7 +77,7 @@ class QueueTarget implements OutboxTarget {
   async send(message: OutboxMessage): Promise<void> {
     const { queues } = await import('@leyyo/queue');
     const { input } = message.payload as QueuePayload;
-    const headers = (input['headers'] ?? {}) as Readonly<Record<string, string>>;
+    const headers = input.headers ?? {};
     await queues.get(message.connection).add(message.destination, {
       ...input,
       headers: { ...headers, [OUTBOX_EVENT_ID_HEADER]: message.id },

@@ -193,6 +193,22 @@ describe('outbox', () => {
     await lifecycle.stop();
   });
 
+  test('[outbox-t39] a memory main made by a write after the start in production fails that write', async () => {
+    vi.stubEnv('DEPLOY_ENV', 'production');
+    const lifecycle = testTool.lifecycle([OutboxHost]);
+    await lifecycle.start();
+    onTestFinished(async () => {
+      await lifecycle.stop();
+    });
+    recordingTarget();
+    const tx = new FakeTransaction();
+    assert.throws(
+      () => outboxes.get().in(tx),
+      testMatch.error({ code: 'leyyo.outbox.memory-refused' }),
+    );
+    assert.equal(outboxes.find(), undefined, 'a refused main is not kept');
+  });
+
   test('[outbox-t16] an outbox of an unknown name or a taken name is a developer error', () => {
     assert.throws(() => outboxes.get('billing'), testMatch.error({ code: 'leyyo.outbox.unknown' }));
     outboxes.attach('billing', memoryOutboxStore());

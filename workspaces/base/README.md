@@ -16,14 +16,14 @@
 🟩 outbox
 🟩 transactional-outbox
 🟩 relay
-🟩 experimental
+🟩 stable
 
 🟦 typescript
 
 🟥 x-be-component
 🟥 x-mr-child
 
-Stability: experimental, no stability promise yet.
+Stability: stable — follows semantic versioning from 1.0.
 
 # @leyyo/outbox
 
@@ -101,6 +101,9 @@ without one). A pod that dies loses what it held, so:
 - elsewhere the start fails with `leyyo.outbox.memory-refused`, unless `memory: { reason }` is
   given to `attachMemory` or `OUTBOX_MEMORY_REASON` is set; then it warns once
   (`leyyo.outbox.memory.exception`).
+- a memory `main` made by the first write after the start is checked when it is made: refused, the
+  write fails with `leyyo.outbox.memory-refused` (and its transaction with it), so no message is
+  kept that would never be sent (outbox-t39).
 
 ## Observability
 

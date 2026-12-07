@@ -10,7 +10,13 @@ Before this repository two outboxes lived in other areas: `@leyyo/entity` kept t
 records in its own store, and `@leyyo/queue` kept jobs in a SQL table (`.outbox({ sql })`). The
 broker had none, though a publish that must follow a database write is its most common need. The
 outbox has nothing to do with records or queues: it is a table and a relay. This repository gives
-every area one engine; queue (queue-296) and entity (entity-800, last) move onto it.
+every area one engine; entity moves onto it last (entity-800).
+
+The queue moved on 2026-12-07: `add(queue, input, { tx })` of `@leyyo/queue` writes into an outbox
+of this area (`main`, or `.outbox('name')` of the queue's setup), so `@leyyo/queue` depends on
+`@leyyo/outbox` as a peer, and both are stable. The queue's own table (`.outbox({ sql })`) stays
+deprecated until the queue's next major, not before 2027-06-07 (queue-300), since a stable package
+keeps a deprecated API 6 months (the user, 2026-12-07).
 
 It is not part of leyyo/core: the core is kept small (`prd.3`) and an outbox needs a database.
 
