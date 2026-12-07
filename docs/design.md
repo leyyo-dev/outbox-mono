@@ -59,8 +59,24 @@ to an outbox before it picks a store.
 
 A message names its target and its destination: `publish(topic, data, options)` goes to a broker
 connection (`brokers.get(options.connection)`), `enqueue(queue, input, options)` to a queue
-connection. Further targets (webhook, HTTP) are defined with `outboxTargets.define(name, target)`;
+connection, `emit(type, data, { owner })` to `emit` of `@leyyo/webhook`, and
+`call(client, method, path, options)` to `request` of the client `client` of `@leyyo/http`
+(outbox-4, 2026-12-07). Further targets are defined with `outboxTargets.define(name, target)`;
 pub/sub and MQTT get none, since their messages may be lost anyway (the user, 2026-12-07).
+
+- The webhook target hands the message to the webhook area, which keeps it and delivers it to the
+  owner's endpoints with its own schedule, signatures and pauses; the outbox only makes sure the
+  emit happens after the commit. The outbox id is the emit's `key` unless the caller gives one, so
+  a message the relay sends twice is emitted once. `@leyyo/webhook` is experimental (0.x), an
+  optional peer.
+- The HTTP target is for a third party or a service without a broker: the client gives the base
+  URL, the token and the address guard, the message the method, the path, the body, the query and
+  its own headers. Only methods that change something (`POST`, `PUT`, `PATCH`, `DELETE`); a read
+  needs no outbox. The outbox id goes as `event-id` and as `Idempotency-Key` (unless the caller
+  gives one), so a receiver that honours the draft (`@Idempotent` of `@leyyo/caller-idempotency`,
+  most payment APIs) answers a second copy without doing the work again. Credentials never go into
+  the payload: they would wait in the store; the client's `tokenProvider` adds them at the send
+  (`authorization` is a reserved header of `HttpClient`).
 
 A row keeps: an id (UUID), the outbox's name, the target, the connection, the destination, the
 payload as JSON (with `key`, `dataVersion`, `headers`), the correlation id of the call that wrote
@@ -82,7 +98,9 @@ One engine, from the relays of queue and entity:
   nothing is counted. Any other failure counts an attempt and waits (`retryMs`, doubled up to
   5 minutes through `retryTool`); after `maxAttempts` the message is parked and logged as an error.
   A `DeveloperError` parks it at the first failure, since a retry would not fix it (the user,
-  2026-12-07).
+  2026-12-07). So does an error with a client status (4xx) other than 408, 409, 423, 425 and 429
+  (outbox-4): the target refused the message as it is (a 422 of an API, a webhook type that is
+  not valid, a broker message too large), and nine more tries would be refused the same way.
 - A round never looks at the stop signal between a send and its delete (the duplicate send fixed in
   queue-mono on 2026-12-07); a message claimed but not sent is given back on a stop.
 - Delivery is at least once. The message's id travels as the `event-id` header, so a consumer drops

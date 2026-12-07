@@ -5,18 +5,23 @@ export { OutboxSchemaConfig } from './config/outbox-schema.config.ts';
 export { OutboxHost } from './host.ts';
 export { memoryOutboxStore } from './memory-store.ts';
 export { outboxMetrics, type OutboxMetrics } from './metrics.ts';
+export { OutboxCallMethodItems, type OutboxCallMethod } from './outbox-call-method.ts';
 export { OutboxSettings } from './outbox.settings.ts';
 export {
   OUTBOX_DEFAULT_NAME,
   outboxes,
   type Outbox,
   type OutboxAttachOptions,
-  type OutboxEnqueueOptions,
   type Outboxes,
-  type OutboxPublishOptions,
-  type OutboxSendOptions,
-  type OutboxWriter,
 } from './outboxes.ts';
+export type {
+  OutboxCallOptions,
+  OutboxEmitOptions,
+  OutboxEnqueueOptions,
+  OutboxPublishOptions,
+  OutboxSendOptions,
+  OutboxWriter,
+} from './outbox-writer.ts';
 export type { OutboxRelayOptions } from './relay.ts';
 export type {
   OutboxDraft,
@@ -27,6 +32,7 @@ export type {
 } from './store.ts';
 export {
   OUTBOX_EVENT_ID_HEADER,
+  OUTBOX_IDEMPOTENCY_HEADER,
   outboxTargets,
   type OutboxMessage,
   type OutboxTarget,

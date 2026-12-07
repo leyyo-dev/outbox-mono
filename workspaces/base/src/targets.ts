@@ -1,7 +1,15 @@
 import { DeveloperError, testResets } from '@leyyo/core';
+import type { OutboxCallMethod } from './outbox-call-method.ts';
 
 /** The header that carries a message's outbox id, so a consumer drops a second copy. */
 export const OUTBOX_EVENT_ID_HEADER = 'event-id';
+
+/**
+ * The header an HTTP call of the outbox carries its id in too, unless the call gives one: the
+ * `Idempotency-Key` of the IETF draft, which `@Idempotent` of `@leyyo/caller-idempotency` and many
+ * public APIs read.
+ */
+export const OUTBOX_IDEMPOTENCY_HEADER = 'Idempotency-Key';
 
 /** A message as a relay hands it to its target. */
 export interface OutboxMessage {
@@ -26,9 +34,10 @@ export interface OutboxTarget {
 }
 
 /**
- * The targets of the outboxes: `broker` (`publish` of `@leyyo/broker`) and `queue` (`add` of
- * `@leyyo/queue`) are defined here, loaded when their first message is sent; further ones
- * (a webhook, an HTTP call) with `define`.
+ * The targets of the outboxes. Built in, each loaded when its first message is sent: `broker`
+ * (`publish` of `@leyyo/broker`), `queue` (`add` of `@leyyo/queue`), `webhook` (`emit` of
+ * `@leyyo/webhook`) and `http` (`request` of a client of `@leyyo/http`); further ones with
+ * `define`.
  */
 export interface OutboxTargets {
   /**
@@ -85,9 +94,68 @@ class QueueTarget implements OutboxTarget {
   }
 }
 
+/** The payload of a webhook message, as `emit` of an outbox writes it. */
+interface WebhookPayload {
+  readonly owner: string;
+  readonly data: unknown;
+  readonly key?: string;
+}
+
+/**
+ * Emits through `@leyyo/webhook`, loaded with the first message: the webhook's own store and sender
+ * deliver it to the endpoints of the owner. Without a key of the caller the outbox id is the key,
+ * so a message the relay sends twice is emitted once.
+ */
+class WebhookTarget implements OutboxTarget {
+  async send(message: OutboxMessage): Promise<void> {
+    const { webhooks } = await import('@leyyo/webhook');
+    const { owner, data, key } = message.payload as WebhookPayload;
+    await webhooks.emit({
+      owner,
+      type: message.destination,
+      data,
+      key: key ?? `outbox:${message.id}`,
+    });
+  }
+}
+
+/** The payload of an HTTP call, as `call` of an outbox writes it. */
+interface HttpPayload {
+  readonly method: OutboxCallMethod;
+  readonly body?: unknown;
+  readonly query?: Readonly<Record<string, string | number | boolean>>;
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
+/**
+ * Calls a client of `@leyyo/http` (`httpClients.get(connection)`), loaded with the first message:
+ * the client gives the base URL, the token, the timeout and the address guard; the message the
+ * method, the path below the base URL, the body, the query and its own headers.
+ */
+class HttpTarget implements OutboxTarget {
+  async send(message: OutboxMessage): Promise<void> {
+    const { httpClients } = await import('@leyyo/http');
+    const { method, body, query, headers = {} } = message.payload as HttpPayload;
+    const hasKey = Object.keys(headers).some(
+      (i) => i.toLowerCase() === OUTBOX_IDEMPOTENCY_HEADER.toLowerCase(),
+    );
+    await httpClients.get(message.connection).request(method, message.destination, {
+      ...(body === undefined ? {} : { body }),
+      ...(query === undefined ? {} : { query }),
+      headers: {
+        ...headers,
+        [OUTBOX_EVENT_ID_HEADER]: message.id,
+        ...(hasKey ? {} : { [OUTBOX_IDEMPOTENCY_HEADER]: message.id }),
+      },
+    });
+  }
+}
+
 const BUILT_IN: ReadonlyMap<string, OutboxTarget> = new Map<string, OutboxTarget>([
   ['broker', new BrokerTarget()],
   ['queue', new QueueTarget()],
+  ['webhook', new WebhookTarget()],
+  ['http', new HttpTarget()],
 ]);
 
 class OutboxTargetsImpl implements OutboxTargets {
@@ -97,7 +165,7 @@ class OutboxTargetsImpl implements OutboxTargets {
     if (this.has(name)) {
       throw new DeveloperError('leyyo.outbox.target-taken', `The outbox target ${name} exists`, {
         name,
-        fix: 'Give the target a name of its own; broker and queue are built in.',
+        fix: 'Give the target a name of its own; broker, queue, webhook and http are built in.',
       });
     }
     this._own.set(name, target);

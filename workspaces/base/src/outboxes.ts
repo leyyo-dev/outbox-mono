@@ -1,6 +1,4 @@
-import { randomUUID } from 'node:crypto';
 import {
-  asl,
   backgroundWork,
   BaseError,
   config,
@@ -16,9 +14,9 @@ import { OutboxMemoryConfig } from './config/outbox-memory.config.ts';
 import { OutboxSchemaConfig } from './config/outbox-schema.config.ts';
 import { memoryOutboxStore } from './memory-store.ts';
 import { outboxMetrics } from './metrics.ts';
+import { type OutboxWriter, OutboxWriterImpl } from './outbox-writer.ts';
 import { OutboxRelay, type OutboxRelayOptions } from './relay.ts';
-import type { OutboxDraft, OutboxStats, OutboxStore, OutboxTransaction } from './store.ts';
-import { outboxTargets } from './targets.ts';
+import type { OutboxStats, OutboxStore, OutboxTransaction } from './store.ts';
 
 /** The name of the outbox `outboxes.get()` answers without a name. */
 export const OUTBOX_DEFAULT_NAME = 'main';
@@ -30,62 +28,6 @@ export interface OutboxAttachOptions extends OutboxRelayOptions {
    * holds when the pod dies. `OUTBOX_MEMORY_REASON` does the same for every memory outbox.
    */
   readonly memory?: { readonly reason: string };
-}
-
-/** Where a message goes besides its destination, and how it is ordered. */
-export interface OutboxSendOptions {
-  /** The connection of the target (`brokers.get(connection)`); `main` by default. */
-  readonly connection?: string | undefined;
-  /** The messages of one key go in the order they were written. */
-  readonly orderKey?: string | undefined;
-}
-
-/** A broker message written into the outbox: `publish` of `@leyyo/broker` once sent. */
-export interface OutboxPublishOptions {
-  /** The broker connection; `main` by default. */
-  readonly connection?: string;
-  /** Messages with the same key keep their order, in the outbox and in the broker. */
-  readonly key?: string;
-  /** The version of the payload's shape; 1 by default. */
-  readonly dataVersion?: number;
-  /** Own headers; `event-id` is written by the outbox. */
-  readonly headers?: Readonly<Record<string, string>>;
-}
-
-/** A queue job written into the outbox: `add` of `@leyyo/queue` once sent. */
-export interface OutboxEnqueueOptions {
-  /** The queue connection; `main` by default. */
-  readonly connection?: string;
-  /** Jobs with the same order key are added in the order they were written. */
-  readonly orderKey?: string;
-}
-
-/** Writes messages into an outbox in one transaction: `outboxes.get().in(tx)`. */
-export interface OutboxWriter {
-  /**
-   * Writes a broker message; it is published once the transaction committed. Answers its outbox
-   * id, sent as the `event-id` header.
-   */
-  publish(topic: string, data: unknown, options?: OutboxPublishOptions): Promise<string>;
-  /**
-   * Writes a queue job (the input of `add` of `@leyyo/queue`: `data` and its options); it is added
-   * once the transaction committed. Answers its outbox id, sent as the `event-id` header.
-   */
-  enqueue(
-    queue: string,
-    input: { readonly data: unknown; readonly headers?: Readonly<Record<string, string>> },
-    options?: OutboxEnqueueOptions,
-  ): Promise<string>;
-  /**
-   * Writes a message for a target of `outboxTargets.define`; the payload must survive JSON.
-   * @throws {DeveloperError} `leyyo.outbox.target-unknown` for a target never defined.
-   */
-  send(
-    target: string,
-    destination: string,
-    payload: unknown,
-    options?: OutboxSendOptions,
-  ): Promise<string>;
 }
 
 /** One outbox: a store and the relay that empties it. */
@@ -175,7 +117,7 @@ class OutboxImpl implements Outbox {
   }
 
   in(tx?: OutboxTransaction): OutboxWriter {
-    return new OutboxWriterImpl(this, tx);
+    return new OutboxWriterImpl(this.store, tx);
   }
 
   runOnce(): Promise<number> {
@@ -188,61 +130,6 @@ class OutboxImpl implements Outbox {
 
   stats(): Promise<OutboxStats> {
     return this.store.stats();
-  }
-}
-
-class OutboxWriterImpl implements OutboxWriter {
-  constructor(
-    private readonly _outbox: OutboxImpl,
-    private readonly _tx: OutboxTransaction | undefined,
-  ) {}
-
-  publish(topic: string, data: unknown, options: OutboxPublishOptions = {}): Promise<string> {
-    const { connection, key, dataVersion, headers } = options;
-    return this._write(
-      'broker',
-      topic,
-      { key, data, dataVersion, headers },
-      { connection, orderKey: key },
-    );
-  }
-
-  enqueue(
-    queue: string,
-    input: { readonly data: unknown; readonly headers?: Readonly<Record<string, string>> },
-    options: OutboxEnqueueOptions = {},
-  ): Promise<string> {
-    return this._write('queue', queue, { input }, options);
-  }
-
-  send(
-    target: string,
-    destination: string,
-    payload: unknown,
-    options: OutboxSendOptions = {},
-  ): Promise<string> {
-    // Asked now, so a message nobody could send is never written.
-    outboxTargets.get(target);
-    return this._write(target, destination, payload, options);
-  }
-
-  private async _write(
-    target: string,
-    destination: string,
-    payload: unknown,
-    options: OutboxSendOptions,
-  ): Promise<string> {
-    const draft: OutboxDraft = {
-      id: randomUUID(),
-      target,
-      connection: options.connection ?? 'main',
-      destination,
-      payload: JSON.stringify(payload),
-      orderKey: options.orderKey,
-      correlationId: asl.correlationId,
-    };
-    await this._outbox.store.write(this._tx, [draft]);
-    return draft.id;
   }
 }
 

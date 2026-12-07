@@ -28,8 +28,8 @@ Stability: stable — follows semantic versioning from 1.0.
 # @leyyo/outbox
 
 A message written in the same transaction as the business data, and sent by a relay after the
-commit: to a broker (`@leyyo/broker`), a queue (`@leyyo/queue`) or a target of the application's
-own. A rolled-back transaction sends nothing; a committed one is sent even when the pod dies right
+commit: to a broker (`@leyyo/broker`), a queue (`@leyyo/queue`), a webhook (`@leyyo/webhook`), an
+HTTP call (`@leyyo/http`) or a target of the application's own. A rolled-back transaction sends nothing; a committed one is sent even when the pod dies right
 after the commit, because the message waits in the store. The application attaches the store:
 `@leyyo/outbox-sql` on PostgreSQL, MySQL or SQLite.
 
@@ -63,10 +63,37 @@ cannot open fails it), starts the relays once the start succeeded, and stops the
 | ------------------------------------------------ | ---------------------------------------------------------------- |
 | `publish(topic, data, { connection, key, ... })` | a message for `brokers.get(connection).publish(topic, ...)`      |
 | `enqueue(queue, { data, ... }, { orderKey })`    | a job for `queues.get(connection).add(queue, ...)`               |
+| `emit(type, data, { owner, key })`               | a webhook for `webhooks.emit({ owner, type, data, key })`        |
+| `call(client, method, path, options)`            | a call for `httpClients.get(client).request(method, path, ...)`  |
 | `send(target, destination, payload, options)`    | a message for a target of `outboxTargets.define(name, { send })` |
 
 Each answers the message's id; it travels as the `event-id` header, so a consumer drops a second
 copy (delivery is at least once).
+
+### Webhooks and HTTP calls
+
+```ts
+await sqls.get('main').transaction(async (tx) => {
+  await tx.execute('UPDATE invoices SET paid = true WHERE id = $1', [id]);
+  await outboxes.get().in(tx).emit('invoices.invoice-paid', { invoiceId: id }, { owner: orgId });
+  await outboxes
+    .get()
+    .in(tx)
+    .call('crm', 'POST', '/contacts', { body: { email }, orderKey: email });
+});
+```
+
+- `emit` hands the webhook to `@leyyo/webhook` after the commit; its sender delivers it to the
+  owner's endpoints, signs it and tries it again on its own schedule. The outbox id is the emit's
+  `key` unless one is given, so a message the relay sends twice is emitted once. The application
+  sets up `@leyyo/webhook` (its store and HTTP client) as its README says.
+- `call` sends through a client the application attached (`new HttpClient({ name: 'crm', baseUrl,
+tokenProvider }).attach()`), to a path below its base URL; `POST`, `PUT`, `PATCH` and `DELETE`
+  only. The outbox id goes as `event-id` and as `Idempotency-Key` unless the call gives its own.
+  Never put credentials into `headers`: they would wait in the store; the client's
+  `tokenProvider` adds them when the call is sent.
+- `@leyyo/webhook` and `@leyyo/http` are optional peers, loaded with the first message of their
+  target; `@leyyo/webhook` is experimental (0.x).
 
 ## Several outboxes
 
@@ -82,11 +109,13 @@ OutboxSql.create('billing').configure({ sql: 'billing', batchSize: 50, maxAttemp
 - Every pod runs a relay for every outbox; a relay claims a message before sending it, so two pods
   never send one message at once. No leader is elected.
 - Messages go oldest first. A message with an order key (the `key` of `publish`, the `orderKey` of
-  `enqueue` and `send`) waits while an older message of its key is unsent, parked ones included.
+  `enqueue`, `emit`, `call` and `send`) waits while an older message of its key is unsent, parked ones included.
 - A target that answers `ServiceUnavailableError` (503) stops the round and gives the claims back;
   nothing is counted. Any other failure waits `retryMs`, doubled up to 5 minutes, and parks the
   message after `maxAttempts`. A `DeveloperError` (a mistake in the code or its setup, such as an invalid
-  queue name) parks it at the first failure, since a retry would not fix it.
+  queue name) parks it at the first failure, since a retry would not fix it; so does an error with
+  a client status (4xx) other than 408, 409, 423, 425 and 429 (a 422 of an API, a webhook type
+  that is not valid), since the target refuses the message as it is.
 - A message is sent in the correlation id of the call that wrote it.
 - `outbox.runOnce()` sends one batch by hand; `outbox.tick(deadline)` sends batches for a platform
   cron.
@@ -114,7 +143,8 @@ without one). A pod that dies loses what it held, so:
 ## Errors
 
 Developer errors: `leyyo.outbox.unknown`, `leyyo.outbox.invalid-name`, `leyyo.outbox.name-taken`,
-`leyyo.outbox.target-taken`, `leyyo.outbox.target-unknown`, `leyyo.outbox.memory-refused`,
+`leyyo.outbox.target-taken`, `leyyo.outbox.target-unknown`, `leyyo.outbox.invalid-input` (a
+webhook without an owner, a call that changes nothing), `leyyo.outbox.memory-refused`,
 `leyyo.outbox.memory-without-commit` (a memory outbox given a transaction it cannot follow).
 
 ## Config and settings

@@ -32,6 +32,12 @@ export interface OutboxRelayOptions {
 /** The longest wait before a failed message is tried again. */
 const RETRY_MAX_MS = 300_000;
 
+/**
+ * Client statuses that may heal by waiting: a timeout (408), a state that changes (409, 423), too
+ * early (425) and too many (429). Every other 4xx answers the same to every try.
+ */
+const PASSING_CLIENT_STATUSES: ReadonlySet<number> = new Set([408, 409, 423, 425, 429]);
+
 const log = logger.named('leyyo.outbox.OutboxRelay');
 
 /**
@@ -40,7 +46,8 @@ const log = logger.named('leyyo.outbox.OutboxRelay');
  *
  * - An unavailable target (`ServiceUnavailableError`, 503) gives the claim back and stops the
  *   round; nothing is counted. Any other failure counts an attempt and waits, doubling up to
- *   5 minutes; after `maxAttempts` the message is parked and logged as an error.
+ *   5 minutes; after `maxAttempts` the message is parked and logged as an error. A developer
+ *   error or a client status (4xx) other than 408, 409, 423, 425 and 429 parks it at once.
  * - A round never looks at the stop signal between a send and its delete, so a sent message is
  *   never left claimed to be sent again; a message claimed but not sent is given back on a stop.
  * - Delivery is at least once.
@@ -241,8 +248,10 @@ export class OutboxRelay {
     const attempts = row.attempts + 1;
     const maxAttempts = Math.max(1, this._options.maxAttempts ?? this._settings().maxAttempts);
     const retryMs = Math.max(0, this._options.retryMs ?? this._settings().retryMs);
-    // A mistake in the code or its setup does not heal by itself: parked at the first failure.
-    const isParked = attempts >= maxAttempts || error instanceof DeveloperError;
+    // A mistake in the code or its setup, or a request the target refuses as it is, does not heal
+    // by itself: parked at the first failure.
+    const isParked =
+      attempts >= maxAttempts || error instanceof DeveloperError || this._isRefused(error);
     const name = (error instanceof Error ? error.name : typeof error).slice(0, 255);
     // The wait of `retryTool`: `retryMs` doubled per failure, capped; without jitter, since every
     // message waits on its own retry time already.
@@ -284,6 +293,20 @@ export class OutboxRelay {
       outboxMetrics.finished(this._outbox, row.target, 'failed');
       log.warn('an outbox message failed and waits', BaseError.cast(error), params);
     }
+  }
+
+  /** Whether the target refused the message as it is: a client status (4xx) that waiting cannot heal. */
+  private _isRefused(error: unknown): boolean {
+    if (!(error instanceof BaseError)) {
+      return false;
+    }
+    const status = error.params['$status'];
+    return (
+      typeof status === 'number' &&
+      status >= 400 &&
+      status < 500 &&
+      !PASSING_CLIENT_STATUSES.has(status)
+    );
   }
 
   private _batchSize(): number {
