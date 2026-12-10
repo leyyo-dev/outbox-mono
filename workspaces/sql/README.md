@@ -60,8 +60,11 @@ OutboxSql.create('billing').configure({ sql: 'billing', table: 'billing_outbox' 
 | `batchSize`, `maxAttempts`, ... | the settings   | the relay of this outbox (see `@leyyo/outbox`)                   |
 
 Write with `outboxes.get(name).in(tx)`, `tx` being the transaction of `sqls.get(sql).transaction`;
-without a transaction the row is written on its own; an object that runs no statements is refused
-(`leyyo.outbox.sql.invalid-transaction`).
+without a transaction the row is written on its own. `tx` is a live transaction of that
+connection, or the connection itself inside its current transaction (`@Transactional`); anything
+else (another connection's transaction, an ended one, an object that runs no statements) is refused
+(`leyyo.outbox.sql.invalid-transaction`). The check asks `activeTransaction` of `@leyyo/sql`
+(2.0.39 or later), so it never opens a transaction or borrows a connection (outbox-t66).
 
 ## The table
 

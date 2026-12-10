@@ -594,6 +594,35 @@ describe('outbox', () => {
     }
   });
 
+  test('[outbox-t67] a loop round cut by its lease budget runs the next round without waiting for the interval', async () => {
+    const realNow = performance.now.bind(performance);
+    let skewMs = 0;
+    const elapsed = vi.spyOn(performance, 'now').mockImplementation(() => realNow() + skewMs);
+    const sent: string[] = [];
+    outboxTargets.define('budget', {
+      send: (message) => {
+        sent.push(message.destination);
+        // The first send uses up the lease of its round; the rest of the batch is given back.
+        if (sent.length === 1) {
+          skewMs += 101;
+        }
+        return Promise.resolve();
+      },
+    });
+    const outbox = outboxes.attachMemory('main', { intervalMs: 600_000, leaseMs: 100 });
+    for (const destination of ['a', 'b', 'c']) {
+      await outbox.in().send('budget', destination, 1);
+    }
+    const lifecycle = testTool.lifecycle([OutboxHost]);
+    onTestFinished(async () => {
+      await lifecycle.stop();
+      elapsed.mockRestore();
+    });
+    await lifecycle.start();
+    await testTool.until(() => sent.length === 3);
+    assert.deepEqual(sent, ['a', 'b', 'c']);
+  });
+
   test('[outbox-t18] the relay loop sends a message without waiting for its interval', async () => {
     const target = recordingTarget();
     outboxes.attachMemory('main', { intervalMs: 600_000 });

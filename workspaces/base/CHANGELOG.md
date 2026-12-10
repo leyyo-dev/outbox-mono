@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.4 (2026-12-10)
+
+outbox: run in the caller's active transaction, ServiceUnavailableError on stop, a cut round that sent continues at once
+
 ## 2.0.3 (2026-12-10)
 
 Outbox: an owner per relay round, the lease budget, release of unsent tails, drain fences

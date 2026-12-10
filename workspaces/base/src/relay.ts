@@ -80,11 +80,18 @@ export class OutboxRelay {
    * Sends one batch of the messages that are due and answers how many it sent. An unavailable
    * target stops the batch and is thrown; the signal stops the round at its next boundary.
    */
-  runOnce(signal?: AbortSignal): Promise<number> {
-    return this._runRound(signal);
+  async runOnce(signal?: AbortSignal): Promise<number> {
+    return (await this._runRound(signal)).sent;
   }
 
-  private async _runRound(signal?: AbortSignal, deadlineMs?: number): Promise<number> {
+  /**
+   * One round: what it sent, and whether it stopped early on the lease or the deadline with
+   * messages left (`isCut`), so the loop runs the next round without waiting for the interval.
+   */
+  private async _runRound(
+    signal?: AbortSignal,
+    deadlineMs?: number,
+  ): Promise<{ sent: number; isCut: boolean }> {
     signal?.throwIfAborted();
     const owner = randomUUID();
     const leaseMs = Math.floor(this._leaseMs());
@@ -101,7 +108,7 @@ export class OutboxRelay {
         // Give back the unsent claims so another round can take them immediately.
         await this._releaseAll(rows.slice(index), owner);
         signal?.throwIfAborted();
-        return sent;
+        return { sent, isCut: true };
       }
       // From here on the round finishes this message before it looks at the signal again.
       try {
@@ -129,7 +136,7 @@ export class OutboxRelay {
       outboxMetrics.finished(this._outbox, row.target, 'sent');
       sent++;
     }
-    return sent;
+    return { sent, isCut: false };
   }
 
   /**
@@ -143,9 +150,10 @@ export class OutboxRelay {
     let sent = 0;
     const deadlineMs = deadline?.getTime();
     while (deadlineMs === undefined || Date.now() < deadlineMs) {
-      const count = await this._runRound(undefined, deadlineMs);
-      sent += count;
-      if (count < this._batchSize()) {
+      const round = await this._runRound(undefined, deadlineMs);
+      sent += round.sent;
+      // A round cut by its lease with progress made goes on; one that sent nothing ends the tick.
+      if (round.sent < this._batchSize() && !(round.isCut && round.sent > 0)) {
         break;
       }
     }
@@ -186,7 +194,9 @@ export class OutboxRelay {
   async stop(timeoutMs?: number): Promise<void> {
     this._restartRequested = false;
     this._isStopping = true;
-    this._roundAbort?.abort();
+    this._roundAbort?.abort(
+      new ServiceUnavailableError('The outbox relay is stopping', { outbox: this._outbox }),
+    );
     this.wake();
     const running = this._running;
     if (running === undefined) {
@@ -214,16 +224,25 @@ export class OutboxRelay {
   private async _loop(signal: AbortSignal): Promise<void> {
     while (!this._hasStopped()) {
       let sent = 0;
+      // A round cut by its lease budget after sending something leaves messages due: the next
+      // round runs at once. One that sent nothing waits, so a lease too short for one send does
+      // not spin.
+      let isCut = false;
       this._isWoken = false;
       try {
-        sent = await this.runOnce(signal);
+        ({ sent, isCut } = await this._runRound(signal));
       } catch (e) {
         if (signal.aborted) {
           return;
         }
         log.warn('outbox round failed', BaseError.cast(e), { outbox: this._outbox });
       }
-      if (sent < this._batchSize() && !this._hasStopped() && !this._wasWoken()) {
+      if (
+        sent < this._batchSize() &&
+        !(isCut && sent > 0) &&
+        !this._hasStopped() &&
+        !this._wasWoken()
+      ) {
         const wait = Math.max(0, this._options.intervalMs ?? this._settings().intervalMs);
         // On the timers of `backgroundWork`: unref'd on Node.js, due at the next tick on an isolate.
         await new Promise<void>((resolve) => {

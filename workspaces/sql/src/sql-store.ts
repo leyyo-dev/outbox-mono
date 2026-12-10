@@ -150,7 +150,7 @@ export class OutboxSqlStore implements OutboxStore {
    */
   async write(tx: OutboxTransaction | undefined, drafts: readonly OutboxDraft[]): Promise<void> {
     const { db, dialect } = await this._resolve();
-    const executor = tx === undefined ? db : await this._executorOf(db, tx);
+    const executor = tx === undefined ? db : this._executorOf(db, tx);
     const p = (index: number): string => dialect.param(index);
     const params: unknown[] = [];
     const rows = drafts.map((draft) => {
@@ -311,20 +311,13 @@ export class OutboxSqlStore implements OutboxStore {
     return { db, dialect: this._dialect };
   }
 
-  /** Resolves the configured connection's current transaction without opening a new one. */
-  private async _executorOf(db: SqlBase, tx: OutboxTransaction): Promise<SqlExecutor> {
-    // SQL joins the current scope before consulting the retry signal. Without that scope,
-    // a pre-aborted signal prevents opening or borrowing a connection.
-    const noScope = AbortSignal.abort();
-    const active = await db
-      .transaction((current) => Promise.resolve(current), { signal: noScope })
-      .catch((error: unknown) => {
-        if (error !== noScope.reason) {
-          throw error;
-        }
-        return undefined;
-      });
-    if (active !== undefined && (tx === active || tx === db)) {
+  /**
+   * The live transaction of the configured connection that `tx` names: a transaction of it, or the
+   * connection itself inside its current transaction. Never opens one or borrows a connection.
+   */
+  private _executorOf(db: SqlBase, tx: OutboxTransaction): SqlExecutor {
+    const active = db.activeTransaction(tx);
+    if (active !== undefined) {
       return active;
     }
     throw new DeveloperError(

@@ -256,6 +256,29 @@ describe('outbox on SQL', () => {
     }
   });
 
+  test('[outbox-t66] the ownership check of a transaction never opens one or borrows a connection', async () => {
+    const db = await database();
+    const target = recordingTarget();
+    await outboxOn();
+
+    const orders = outboxes.get('orders');
+    await db.transaction(async (tx) => {
+      const opened = vi.spyOn(db, 'transaction');
+      try {
+        await orders.in(tx).send('fake', 'own', 1);
+        await orders.in(db).send('fake', 'scope', 2);
+        assert.equal(opened.mock.calls.length, 0);
+      } finally {
+        opened.mockRestore();
+      }
+    });
+    assert.equal(await orders.runOnce(), 2);
+    assert.deepEqual(
+      target.sent.map((m) => m.destination),
+      ['own', 'scope'],
+    );
+  });
+
   test('[outbox-t50] a pool requires its active transaction and an expired handle is rejected', async () => {
     const db = await database();
     const target = recordingTarget();

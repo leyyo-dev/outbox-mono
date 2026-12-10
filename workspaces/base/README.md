@@ -177,4 +177,7 @@ webhook without an owner, a call that changes nothing), `leyyo.outbox.memory-ref
 
 The options of `attach` (`batchSize`, `intervalMs`, ...) override the settings for one outbox.
 
+A round that runs out of its lease (`leaseMs`) gives the rest of its claims back; when it sent
+something, the next round runs at once instead of after `intervalMs` (outbox-t67).
+
 The schema step `outbox` (`leyyo run core.schema`) makes the tables of every outbox.
