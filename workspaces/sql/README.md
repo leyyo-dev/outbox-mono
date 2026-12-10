@@ -69,7 +69,10 @@ else (another connection's transaction, an ended one, an object that runs no sta
 ## The table
 
 The schema step `outbox` (`leyyo run core.schema`) makes the table and its indexes, or the start
-does when `OUTBOX_SCHEMA_ON_START` (or `SCHEMA_ON_START`) says so. Each row has a sequence number
+does when `OUTBOX_SCHEMA_ON_START` (or `SCHEMA_ON_START`) says so. When the start does not make
+it (`staging`, `production`), it asks the database's catalog, and a missing table stops the start
+with `leyyo.outbox.missing-table`, which names `leyyo run core.schema`, instead of failing every
+write and every round of the relay (outbox-t68). Each row has a sequence number
 (an identity column, `AUTOINCREMENT`, `AUTO_INCREMENT`), so "oldest first" never depends on the
 clocks of the pods; leases and retry times use the database's clock.
 

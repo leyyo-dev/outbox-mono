@@ -21,6 +21,8 @@ interface SqlDialect {
   readonly now: string;
   /** The statements that make the table and its indexes when they are missing. */
   create(table: string): readonly string[];
+  /** A query on the catalog with a row when the table exists (`table` is a checked name). */
+  exists(table: string): string;
 }
 
 /** The columns after the sequence, the same on every database but the payload's type. */
@@ -58,6 +60,7 @@ const DIALECTS: Readonly<Record<string, SqlDialect>> = {
       `CREATE TABLE IF NOT EXISTS ${table} (seq BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, ${COLUMNS('TEXT')})`,
       ...INDEXES(table),
     ],
+    exists: (table) => `SELECT 1 AS found WHERE to_regclass('${table}') IS NOT NULL`,
   },
   sqlite: {
     param: () => '?',
@@ -66,6 +69,8 @@ const DIALECTS: Readonly<Record<string, SqlDialect>> = {
       `CREATE TABLE IF NOT EXISTS ${table} (seq INTEGER PRIMARY KEY AUTOINCREMENT, ${COLUMNS('TEXT')})`,
       ...INDEXES(table),
     ],
+    exists: (table) =>
+      `SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = '${table}'`,
   },
   mysql: {
     param: () => '?',
@@ -74,6 +79,8 @@ const DIALECTS: Readonly<Record<string, SqlDialect>> = {
     create: (table) => [
       `CREATE TABLE IF NOT EXISTS ${table} (seq BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, ${COLUMNS('LONGTEXT')}, INDEX ix_${table}_outbox_seq (outbox, seq), INDEX ix_${table}_outbox_order_key (outbox, order_key, seq))`,
     ],
+    exists: (table) =>
+      `SELECT 1 AS found FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '${table}'`,
   },
 };
 
@@ -133,6 +140,13 @@ export class OutboxSqlStore implements OutboxStore {
   async planSchema(): Promise<readonly string[]> {
     const { dialect } = await this._resolve();
     return dialect.create(this._table);
+  }
+
+  /** Whether the table exists, asked on the database's catalog (outbox-63). */
+  async hasSchema(): Promise<boolean> {
+    const { db, dialect } = await this._resolve();
+    const answer: SqlResult = await db.execute(dialect.exists(this._table));
+    return answer.rows.length > 0;
   }
 
   /**

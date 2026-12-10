@@ -67,8 +67,14 @@ async function runOn(db: SqlBase): Promise<{ sent: string[]; stats: OutboxStats 
     },
   });
   OutboxSql.create('orders').configure({ sql: 'main', table: TABLE, maxAttempts: 1 }).attach();
+  const never = new OutboxSqlStore('orders', 'main', 'leyyo_outbox_never_made', () =>
+    Promise.resolve(db),
+  );
+  assert.equal(await never.hasSchema(), false);
   await outboxes.applySchema();
   await outboxes.applySchema();
+  const made = new OutboxSqlStore('orders', 'main', TABLE, () => Promise.resolve(db));
+  assert.equal(await made.hasSchema(), true);
   const outbox = outboxes.get('orders');
   await db.transaction(async (tx) => {
     await outbox.in(tx).send('fake', 'first', 1, { orderKey: 'order-1' });

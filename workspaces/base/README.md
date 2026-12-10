@@ -180,4 +180,6 @@ The options of `attach` (`batchSize`, `intervalMs`, ...) override the settings f
 A round that runs out of its lease (`leaseMs`) gives the rest of its claims back; when it sent
 something, the next round runs at once instead of after `intervalMs` (outbox-t67).
 
-The schema step `outbox` (`leyyo run core.schema`) makes the tables of every outbox.
+The schema step `outbox` (`leyyo run core.schema`) makes the tables of every outbox. A store that can
+tell (`hasSchema` of `OutboxStore`, the SQL store) is asked at a start that does not make them, and
+a missing table stops the start (`leyyo.outbox.missing-table`).

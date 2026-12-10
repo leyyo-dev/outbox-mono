@@ -1,6 +1,6 @@
 {
   "name": "@leyyo/outbox-sql",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "The outbox of the Leyyo platform on a SQL connection of @leyyo/sql: PostgreSQL, MySQL and SQLite, written in the caller's transaction",
   "keywords": [
     "leyyo",

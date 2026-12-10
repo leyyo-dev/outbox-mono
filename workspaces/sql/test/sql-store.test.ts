@@ -1,7 +1,7 @@
 import { afterEach, describe, onTestFinished, test, vi } from 'vitest';
 import { strict as assert } from 'node:assert';
 import { testMatch, testTool } from '@leyyo/core/testing';
-import { config, connections, testResets } from '@leyyo/core';
+import { config, connections, DeveloperError, testResets } from '@leyyo/core';
 import { OutboxHost, outboxes, outboxTargets, type OutboxMessage } from '@leyyo/outbox';
 import { OUTBOX_SQL_TABLE, OutboxSql } from '@leyyo/outbox-sql';
 import { sqls } from '@leyyo/sql';
@@ -313,5 +313,19 @@ describe('outbox on SQL', () => {
     await db.transaction((tx) => outboxes.get('orders').in(tx).send('fake', 'a', 1));
     await testTool.until(() => target.sent.length === 1);
     testMatch.same(await outboxes.get('orders').stats(), { backlog: 0, parked: 0 });
+  });
+
+  test('[outbox-t68] without the schema at start a missing table stops the start, as the catalog tells', async () => {
+    const db = await database();
+    config.load({ sources: [testTool.source({ OUTBOX_SCHEMA_ON_START: 'false' })] });
+    OutboxSql.create('orders').configure({ sql: 'main', intervalMs: 20 }).attach();
+    const missing = await testTool.rejectionOf(testTool.lifecycle([OutboxHost]).start());
+    assert.ok(missing instanceof DeveloperError);
+    assert.equal(missing.code, 'leyyo.outbox.missing-table');
+    testMatch.like(missing.params, { outbox: 'orders', store: 'sql:main' });
+    const store = new OutboxSqlStore('orders', 'main', OUTBOX_SQL_TABLE, () => Promise.resolve(db));
+    assert.equal(await store.hasSchema(), false);
+    await store.applySchema();
+    assert.equal(await store.hasSchema(), true);
   });
 });

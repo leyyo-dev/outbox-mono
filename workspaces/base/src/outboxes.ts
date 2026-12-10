@@ -315,6 +315,18 @@ class OutboxesImpl implements Outboxes {
       await outbox.store.applySchema?.();
     }
     await outbox.store.open();
+    if (!outbox.isMemory && !isOnStart && (await outbox.store.hasSchema?.()) === false) {
+      throw new DeveloperError(
+        'leyyo.outbox.missing-table',
+        `The table of the outbox ${outbox.name} is missing in its store ${outbox.store.name}`,
+        {
+          outbox: outbox.name,
+          store: outbox.store.name,
+          hint: 'The outbox table is made by the schema command, never on connect; without it every write of the outbox fails and the relay fails every round.',
+          fix: 'Run leyyo run core.schema (its step outbox) against this database before starting the service, or set SCHEMA_ON_START=true (development and tests make it by default).',
+        },
+      );
+    }
     this._opened.add(outbox);
     log.info('outbox started', { outbox: outbox.name, store: outbox.store.name });
   }

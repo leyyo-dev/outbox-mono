@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.4 (2026-12-10)
+
+outbox: a missing SQL table stops the start (outbox-63)
+
 ## 0.1.3 (2026-12-10)
 
 outbox: run in the caller's active transaction, ServiceUnavailableError on stop, a cut round that sent continues at once

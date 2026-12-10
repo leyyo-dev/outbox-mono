@@ -58,6 +58,12 @@ export interface OutboxStore {
   /** Makes the table or collection when it is missing; may run again and on several pods. */
   applySchema?(): Promise<void>;
   /**
+   * Whether the table or collection of the store exists; asked at the start when the schema is not
+   * made there, so a missing table stops the start instead of every write (outbox-63). A store
+   * that cannot tell leaves it out.
+   */
+  hasSchema?(): Promise<boolean>;
+  /**
    * Writes messages in the caller's transaction (`undefined`: outside one, where the store allows
    * it), so they are committed or rolled back with the caller's data.
    */
