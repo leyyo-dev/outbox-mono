@@ -6,6 +6,8 @@ import {
   backgroundWork,
   config,
   DeveloperError,
+  Injectable,
+  OnServe,
   ServiceUnavailableError,
   testResets,
 } from '@leyyo/core';
@@ -393,6 +395,26 @@ describe('outbox', () => {
       }
     },
   );
+
+  test('[outbox-t69] a store that cannot open fails the start before any serve hook opens a port', async () => {
+    config.load({ sources: [testTool.source()] });
+    let isServed = false;
+    @Injectable()
+    class Port {
+      @OnServe()
+      listen(): void {
+        isServed = true;
+      }
+    }
+    const store = memoryOutboxStore();
+    vi.spyOn(store, 'open').mockRejectedValue(new ServiceUnavailableError({ table: 'outbox' }));
+    outboxes.attach('closed', store);
+    await assert.rejects(
+      testTool.lifecycle([OutboxHost, Port]).start(),
+      testMatch.error({ name: 'LifecycleHookError', params: { stage: 'verify' } }),
+    );
+    assert.equal(isServed, false);
+  });
 
   test('[outbox-t55] a late serve outcome cannot reactivate relays after drain', async () => {
     config.load({ sources: [testTool.source()] });

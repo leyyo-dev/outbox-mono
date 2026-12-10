@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.6 (2026-12-10)
+
+outbox: stores open with the start checks (OnVerify), before any port is opened
+
 ## 2.0.5 (2026-12-10)
 
 outbox: a missing SQL table stops the start (outbox-63)
