@@ -1,4 +1,4 @@
-import { afterEach, describe, onTestFinished, test } from 'vitest';
+import { afterEach, describe, onTestFinished, test, vi } from 'vitest';
 import { strict as assert } from 'node:assert';
 import { testMatch, testTool } from '@leyyo/core/testing';
 import { config, connections, testResets } from '@leyyo/core';
@@ -6,6 +6,7 @@ import { OutboxHost, outboxes, outboxTargets, type OutboxMessage } from '@leyyo/
 import { OUTBOX_SQL_TABLE, OutboxSql } from '@leyyo/outbox-sql';
 import { sqls } from '@leyyo/sql';
 import { SqlSqlite } from '@leyyo/sql-sqlite';
+import { OutboxSqlStore } from '../src/sql-store.ts';
 
 afterEach(async () => {
   for (const db of sqls.list()) {
@@ -110,6 +111,95 @@ describe('outbox on SQL', () => {
     testMatch.same(await outbox.stats(), { backlog: 1, parked: 0 });
   });
 
+  test.each([
+    { retryAfterMs: 60_000, due: false },
+    { retryAfterMs: 0, due: true },
+  ])(
+    '[outbox-t52] a stale SQL selection cannot claim a rescheduled row (due=$due)',
+    async ({ retryAfterMs, due }) => {
+      const db = await database();
+      recordingTarget();
+      await outboxOn();
+      const id = await outboxes.get('orders').in().send('fake', 'retry-race', 1);
+      const store = new OutboxSqlStore('orders', db.name, OUTBOX_SQL_TABLE, () =>
+        Promise.resolve(db),
+      );
+      const selected = Promise.withResolvers<undefined>();
+      const resume = Promise.withResolvers<undefined>();
+      const execute = db.execute.bind(db);
+      const query = vi.spyOn(db, 'execute').mockImplementationOnce(async (sql, params) => {
+        const result = await execute(sql, params);
+        selected.resolve(undefined);
+        await resume.promise;
+        return result;
+      });
+      const stale = store.claim('stale', 1, 60_000);
+      try {
+        await selected.promise;
+        assert.equal((await store.claim('current', 1, 60_000))[0]?.id, id);
+        await store.fail(id, 'current', { attempts: 1, name: 'TemporaryError', retryAfterMs });
+        resume.resolve(undefined);
+        assert.deepEqual(await stale, []);
+        const fresh = await store.claim('fresh', 1, 60_000);
+        assert.deepEqual(
+          fresh.map((row) => row.attempts),
+          due ? [1] : [],
+        );
+      } finally {
+        resume.resolve(undefined);
+        await stale;
+        query.mockRestore();
+      }
+    },
+  );
+
+  test.each([false, true])(
+    '[outbox-t62] a failed SQL batch claim preserves its error and attempts release (cleanup fails=%s)',
+    async (cleanupFails) => {
+      const db = await database();
+      recordingTarget();
+      await outboxOn();
+      const outbox = outboxes.get('orders');
+      const first = await outbox.in().send('fake', 'first', 1);
+      const second = await outbox.in().send('fake', 'second', 2);
+      const unrelated = await outbox.in().send('fake', 'unrelated', 3);
+      const store = new OutboxSqlStore('orders', db.name, OUTBOX_SQL_TABLE, () =>
+        Promise.resolve(db),
+      );
+      await db.execute(
+        `UPDATE ${OUTBOX_SQL_TABLE} SET claimed_by = ?, claimed_until = 9999999999999 WHERE id = ?`,
+        ['same-owner', unrelated],
+      );
+      const failure = new Error('the second claim confirmation was lost');
+      const execute = db.execute.bind(db);
+      const query = vi
+        .spyOn(db, 'execute')
+        .mockImplementationOnce(execute)
+        .mockImplementationOnce(execute)
+        .mockImplementationOnce(async (sql, params) => {
+          await execute(sql, params);
+          throw failure;
+        });
+      if (cleanupFails) {
+        query.mockRejectedValueOnce(new Error('cleanup connection failed'));
+      }
+      try {
+        await assert.rejects(
+          store.claim('same-owner', 2, 60_000),
+          (error: unknown) => error === failure,
+        );
+        const next = await store.claim('next-owner', 3, 60_000);
+        assert.deepEqual(
+          next.map((row) => row.id),
+          cleanupFails ? [] : [first, second],
+        );
+        assert.equal(await store.delete(unrelated, 'same-owner'), true);
+      } finally {
+        query.mockRestore();
+      }
+    },
+  );
+
   test('[outbox-t22] several outboxes share one table, each with its own messages', async () => {
     await database();
     const target = recordingTarget();
@@ -142,6 +232,50 @@ describe('outbox on SQL', () => {
       outboxes.get('orders').in({}).send('fake', 'a', 1),
       testMatch.error({ code: 'leyyo.outbox.sql.invalid-transaction' }),
     );
+  });
+
+  test('[outbox-t49] an outbox rejects another connection’s transaction before writing', async () => {
+    const main = await database();
+    const foreign = SqlSqlite.create('foreign').configure({ file: ':memory:' }).attach();
+    await foreign.connect();
+    recordingTarget();
+    OutboxSql.create('foreign').configure({ sql: 'foreign' }).attach();
+    await outboxOn();
+
+    const orders = outboxes.get('orders');
+    const invalid = testMatch.error({ code: 'leyyo.outbox.sql.invalid-transaction' });
+    await foreign.transaction(async (otherTx) => {
+      await assert.rejects(orders.in(otherTx).send('fake', 'foreign', 1), invalid);
+      await main.transaction(async () => {
+        await assert.rejects(orders.in(otherTx).send('fake', 'nested-foreign', 1), invalid);
+      });
+    });
+    for (const db of [main, foreign]) {
+      const result = await db.execute(`SELECT id FROM ${OUTBOX_SQL_TABLE}`);
+      assert.deepEqual(result.rows, []);
+    }
+  });
+
+  test('[outbox-t50] a pool requires its active transaction and an expired handle is rejected', async () => {
+    const db = await database();
+    const target = recordingTarget();
+    await outboxOn();
+
+    const orders = outboxes.get('orders');
+    const invalid = testMatch.error({ code: 'leyyo.outbox.sql.invalid-transaction' });
+    const expired = await db.transaction(async (tx) => {
+      await orders.in(db).send('fake', 'held', 1);
+      return tx;
+    });
+    await db.transaction(async () => {
+      await assert.rejects(orders.in(expired).send('fake', 'expired', 1), invalid);
+    });
+    assert.equal(await orders.runOnce(), 1);
+    assert.equal(target.sent.length, 1);
+
+    await db.close();
+    await assert.rejects(orders.in(db).send('fake', 'no-scope', 1), invalid);
+    assert.equal(db.isConnected, false);
   });
 
   test('[outbox-t24] the host makes the table at start and its relay sends', async () => {

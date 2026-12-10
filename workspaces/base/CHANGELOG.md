@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.3 (2026-12-10)
+
+Outbox: an owner per relay round, the lease budget, release of unsent tails, drain fences
+
 ## 2.0.2 (2026-12-07)
 
 Add the outbox hooks: a relay started or stopped, a message parked

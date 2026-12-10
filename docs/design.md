@@ -37,6 +37,11 @@ await sqls.get('main').transaction(async (tx) => {
 });
 ```
 
+For SQL writes with `in(tx)`, the transaction must be the current one on the configured
+connection. Inside that scope callers can also pass the configured connection itself.
+A foreign or expired transaction, or a connection passed outside its transaction, fails
+before the row is inserted.
+
 `outboxes.get(name)` answers `main` when no name is given. The tuning (batch, interval, attempts,
 waits, lease) is `OutboxSettings`, changeable while running; a store's setup may override it.
 
@@ -89,8 +94,9 @@ database's clock, and the relay's bookkeeping (`attempts`, `retry_at`, `parked_a
 One engine, from the relays of queue and entity:
 
 - Every pod may run a relay; a relay claims a message before it sends it (`claimed_by`,
-  `claimed_until`, held for `leaseMs`), with a conditional update, so two relays never send one
-  message at once. No leader is elected.
+  `claimed_until`, held for `leaseMs`), with a conditional update. A relay stops starting sends
+  when its local lease budget expires, measured from before the claim. A send that began inside
+  the lease can still be in flight when a new relay takes the message. No leader is elected.
 - The order: messages go oldest first. A message with an `order_key` never goes while an older
   message of the same key is unsent (waiting, failed or parked), so the messages of one record keep
   their order; messages without a key pass each other.
@@ -101,8 +107,18 @@ One engine, from the relays of queue and entity:
   2026-12-07). So does an error with a client status (4xx) other than 408, 409, 423, 425 and 429
   (outbox-4): the target refused the message as it is (a 422 of an API, a webhook type that is
   not valid, a broker message too large), and nine more tries would be refused the same way.
-- A round never looks at the stop signal between a send and its delete (the duplicate send fixed in
-  queue-mono on 2026-12-07); a message claimed but not sent is given back on a stop.
+- A cron deadline prevents new sends after the deadline, including after a slow claim. A send
+  already in progress may still finish and be acknowledged.
+- When acknowledging a send fails, the relay releases the unsent batch tail. The uncertain
+  message stays under its existing lease and can be retried if it was not deleted.
+- SQL claims recheck the selected attempt count and retry time in the update. A stale selection
+  cannot claim a newly rescheduled row.
+- A failed SQL batch claim tries to release just the rows acquired by that batch, including
+  the row whose update failed to confirm. If cleanup fails, the rows become eligible at expiry.
+- Each relay round sets a fresh claim owner. A late send can complete after the lease expires,
+  but its delete, release and failure updates cannot affect a replacement claim. A round attempts
+  to delete a sent message during stop. Stop signals the active round immediately, so it
+  gives back unsent claims at the next message boundary.
 - Delivery is at least once. The message's id travels as the `event-id` header, so a consumer drops
   a second copy.
 - Leases are counted by the database's clock where the store has one, so clocks of pods that differ
@@ -110,7 +126,9 @@ One engine, from the relays of queue and entity:
 - A message is sent in a context of the correlation id that wrote it.
 
 `OutboxHost` starts the relays once the start succeeded (`activationOutcome` of the serve hook)
-and stops them at drain, within the drain's budget.
+and stops them at drain, within a share of the actual drain budget. Store opens and serve
+activation that resolve after drain cannot start a relay. An explicit restart waits for the
+previous round to settle, and a subsequent stop cancels that queued restart.
 
 ## 6. Stores
 

@@ -45,7 +45,7 @@ export interface Outbox {
   runOnce(): Promise<number>;
   /**
    * Sends batches until one is not full, for a platform cron; nothing while the relay loop runs.
-   * No batch starts after `deadline`.
+   * No send starts after `deadline`; a send already in progress can finish and be acknowledged.
    */
   tick(deadline?: Date): Promise<number>;
   /** How many messages wait. */
@@ -147,6 +147,7 @@ class OutboxImpl implements Outbox {
 class OutboxesImpl implements Outboxes {
   private readonly _outboxes = new Map<string, OutboxImpl>();
   private _isStarted = false;
+  private _generation = 0;
   /** Set by the first `open`: a memory outbox made since is checked when it is made. */
   private _isOpened = false;
   private readonly _opened = new WeakSet<OutboxImpl>();
@@ -186,11 +187,15 @@ class OutboxesImpl implements Outboxes {
   }
 
   async open(): Promise<void> {
+    const generation = this._generation;
     this._isOpened = true;
     const isOnStart = schemaSteps.isOnStart(config.get(OutboxSchemaConfig).onStart);
     for (const outbox of this._outboxes.values()) {
       if (!this._opened.has(outbox)) {
         await this._open(outbox, isOnStart);
+        if (generation !== this._generation) {
+          return;
+        }
       }
     }
   }
@@ -199,7 +204,11 @@ class OutboxesImpl implements Outboxes {
     if (this._isStarted) {
       return;
     }
+    const generation = this._generation;
     await this.open();
+    if (generation !== this._generation) {
+      return;
+    }
     this._isStarted = true;
     for (const outbox of this._outboxes.values()) {
       outbox.relay.start();
@@ -207,6 +216,7 @@ class OutboxesImpl implements Outboxes {
   }
 
   async stop(timeoutMs?: number): Promise<void> {
+    this._generation++;
     this._isStarted = false;
     await Promise.all([...this._outboxes.values()].map((o) => o.relay.stop(timeoutMs)));
   }
@@ -230,6 +240,7 @@ class OutboxesImpl implements Outboxes {
   }
 
   $testReset(): void {
+    this._generation++;
     for (const outbox of this._outboxes.values()) {
       void outbox.relay.stop(0);
     }
@@ -274,11 +285,14 @@ class OutboxesImpl implements Outboxes {
     this._outboxes.set(name, outbox);
     this._registerHealth(outbox);
     if (this._isStarted) {
+      const generation = this._generation;
       // Attached after the start: opened and started now.
       backgroundWork.defer(
         this._open(outbox, false, true)
           .then(() => {
-            outbox.relay.start();
+            if (generation === this._generation) {
+              outbox.relay.start();
+            }
           })
           .catch((e: unknown) => {
             log.error('an outbox attached after the start could not start', BaseError.cast(e), {

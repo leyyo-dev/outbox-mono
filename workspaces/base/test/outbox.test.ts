@@ -1,7 +1,14 @@
 import { afterEach, describe, onTestFinished, test, vi } from 'vitest';
 import { strict as assert } from 'node:assert';
 import { testMatch, testTool } from '@leyyo/core/testing';
-import { asl, DeveloperError, ServiceUnavailableError, testResets } from '@leyyo/core';
+import {
+  asl,
+  backgroundWork,
+  config,
+  DeveloperError,
+  ServiceUnavailableError,
+  testResets,
+} from '@leyyo/core';
 import { BrokerHost, brokers, type BrokerMessage } from '@leyyo/broker';
 import { BrokerMemory } from '@leyyo/broker/testing';
 import { QueueHost, queues } from '@leyyo/queue';
@@ -57,6 +64,46 @@ afterEach(async () => {
 });
 
 describe('outbox', () => {
+  test('[outbox-t51] a late round cannot delete a claim taken by a newer round of the same relay', async () => {
+    let now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const firstStarted = Promise.withResolvers<undefined>();
+    const secondStarted = Promise.withResolvers<undefined>();
+    const firstSend = Promise.withResolvers<undefined>();
+    const secondSend = Promise.withResolvers<undefined>();
+    const send = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        firstStarted.resolve(undefined);
+        return firstSend.promise;
+      })
+      .mockImplementationOnce(() => {
+        secondStarted.resolve(undefined);
+        return secondSend.promise;
+      });
+    outboxTargets.define('overlap', { send });
+    const outbox = outboxes.attachMemory('overlap', { leaseMs: 100 });
+    try {
+      await outbox.in().send('overlap', 'orders.created', 1);
+      const old = outbox.runOnce();
+      await firstStarted.promise;
+      now += 101;
+      const current = outbox.runOnce();
+      await secondStarted.promise;
+      firstSend.resolve(undefined);
+      await old;
+      const pending = await outbox.stats();
+      secondSend.resolve(undefined);
+      await current;
+      assert.equal(pending.backlog, 1);
+      assert.equal((await outbox.stats()).backlog, 0);
+    } finally {
+      firstSend.resolve(undefined);
+      secondSend.resolve(undefined);
+      clock.mockRestore();
+    }
+  });
+
   test('[outbox-t7] a memory outbox sends a message written outside a transaction', async () => {
     const target = recordingTarget();
     const outbox = outboxes.get();
@@ -163,6 +210,39 @@ describe('outbox', () => {
     testMatch.same(await outbox.stats(), { backlog: 1, parked: 0 });
     assert.equal(await outbox.runOnce(), 1);
     assert.equal(sends, 2);
+  });
+
+  test('[outbox-t53] relay stop acknowledges the active send and gives back the unsent batch tail', async () => {
+    const outbox = outboxes.get();
+    const seen: string[] = [];
+    const started = Promise.withResolvers<undefined>();
+    const finish = Promise.withResolvers<undefined>();
+    outboxTargets.define('draining', {
+      send: (message) => {
+        seen.push(message.destination);
+        if (message.destination === 'first') {
+          started.resolve(undefined);
+          return finish.promise;
+        }
+        return Promise.resolve();
+      },
+    });
+    await outbox.in().send('draining', 'first', 1);
+    await outbox.in().send('draining', 'second', 2);
+    const lifecycle = testTool.lifecycle([OutboxHost]);
+    await lifecycle.start();
+    onTestFinished(async () => {
+      finish.resolve(undefined);
+      await lifecycle.stop();
+    });
+    await started.promise;
+    const stopped = outboxes.stop(1000);
+    finish.resolve(undefined);
+    await stopped;
+    assert.deepEqual(seen, ['first']);
+    assert.equal((await outbox.stats()).backlog, 1);
+    assert.equal(await outbox.runOnce(), 1);
+    assert.deepEqual(seen, ['first', 'second']);
   });
 
   test('[outbox-t14] a message is sent in a context of the correlation id that wrote it', async () => {
@@ -278,6 +358,240 @@ describe('outbox', () => {
     assert.equal(job.wire.headers[OUTBOX_EVENT_ID_HEADER], id);
     assert.equal(job.wire.headers['tenant'], 't1');
     assert.equal(queues.get(), queue);
+  });
+
+  test.each([false, true])(
+    '[outbox-t54] a store opening across stop cannot start its relay (late attachment=%s)',
+    async (lateAttachment) => {
+      config.load({ sources: [testTool.source()] });
+      const opened = Promise.withResolvers<undefined>();
+      const opening = Promise.withResolvers<undefined>();
+      const store = memoryOutboxStore();
+      vi.spyOn(store, 'open').mockImplementation(() => {
+        opening.resolve(undefined);
+        return opened.promise;
+      });
+      const claim = vi.spyOn(store, 'claim');
+      if (lateAttachment) {
+        await outboxes.start();
+      }
+      outboxes.attach('gated', store);
+      const starting = lateAttachment ? Promise.resolve() : outboxes.start();
+      try {
+        await opening.promise;
+        await outboxes.stop();
+        opened.resolve(undefined);
+        await starting;
+        await backgroundWork.settle();
+        assert.equal(claim.mock.calls.length, 0);
+        await outboxes.start();
+        assert.equal(claim.mock.calls.length, 1);
+      } finally {
+        opened.resolve(undefined);
+        await starting;
+        await outboxes.stop();
+      }
+    },
+  );
+
+  test('[outbox-t55] a late serve outcome cannot reactivate relays after drain', async () => {
+    config.load({ sources: [testTool.source()] });
+    const host = new OutboxHost();
+    const outcome = Promise.withResolvers<boolean>();
+    const store = memoryOutboxStore();
+    const claim = vi.spyOn(store, 'claim');
+    outboxes.attach('gated', store);
+    try {
+      await host.start({
+        stage: 'serve',
+        signal: new AbortController().signal,
+        timeoutMs: 100,
+        activationOutcome: outcome.promise,
+      });
+      await host.stop();
+      outcome.resolve(true);
+      await backgroundWork.settle();
+      assert.equal(claim.mock.calls.length, 0);
+    } finally {
+      outcome.resolve(false);
+      await host.stop();
+    }
+  });
+
+  test.each([false, true])(
+    '[outbox-t57] restart waits for a timed-out round and a new stop can cancel it (cancel=%s)',
+    async (cancelRestart) => {
+      config.load({ sources: [testTool.source()] });
+      const entered = Promise.withResolvers<undefined>();
+      const release = Promise.withResolvers<undefined>();
+      const seen: string[] = [];
+      outboxTargets.define('restart', {
+        send: (message) => {
+          seen.push(message.destination);
+          if (message.destination === 'first') {
+            entered.resolve(undefined);
+            return release.promise;
+          }
+          return Promise.resolve();
+        },
+      });
+      const outbox = outboxes.attachMemory('restart', { intervalMs: 60_000 });
+      await outbox.in().send('restart', 'first', 1);
+      await outbox.in().send('restart', 'second', 2);
+      await outboxes.start();
+      try {
+        await entered.promise;
+        await outboxes.stop(1);
+        await outboxes.start();
+        assert.deepEqual(seen, ['first']);
+        const stopped = cancelRestart ? outboxes.stop() : undefined;
+        release.resolve(undefined);
+        if (stopped === undefined) {
+          await testTool.until(() => seen.length === 2, { timeoutMs: 200 });
+          assert.deepEqual(seen, ['first', 'second']);
+        } else {
+          await stopped;
+          assert.deepEqual(seen, ['first']);
+          assert.equal((await outbox.stats()).backlog, 1);
+        }
+      } finally {
+        release.resolve(undefined);
+        await outboxes.stop();
+      }
+    },
+  );
+
+  test('[outbox-t58] a cron deadline leaves the unsent tail of a claimed batch available', async () => {
+    let now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const sent: string[] = [];
+    outboxTargets.define('cron', {
+      send: (message) => {
+        sent.push(message.destination);
+        now += 101;
+        return Promise.resolve();
+      },
+    });
+    const outbox = outboxes.get();
+    try {
+      await outbox.in().send('cron', 'first', 1);
+      await outbox.in().send('cron', 'second', 2);
+      assert.equal(await outbox.tick(new Date(now + 100)), 1);
+      assert.deepEqual(sent, ['first']);
+      assert.equal((await outbox.stats()).backlog, 1);
+      assert.equal(await outbox.runOnce(), 1);
+      assert.deepEqual(sent, ['first', 'second']);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test('[outbox-t59] a claim that returns after the cron deadline starts no delivery', async () => {
+    let now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const target = recordingTarget('late-claim');
+    const store = memoryOutboxStore();
+    const claim = store.claim.bind(store);
+    const delayed = vi.spyOn(store, 'claim').mockImplementationOnce(async (...args) => {
+      const rows = await claim(...args);
+      now += 101;
+      return rows;
+    });
+    const outbox = outboxes.attach('cron', store);
+    try {
+      await outbox.in().send('late-claim', 'first', 1);
+      assert.equal(await outbox.tick(new Date(now + 100)), 0);
+      assert.equal(target.sent.length, 0);
+      assert.equal(await outbox.runOnce(), 1);
+    } finally {
+      delayed.mockRestore();
+      clock.mockRestore();
+    }
+  });
+
+  test('[outbox-t60] an acknowledgement error releases only the unsent batch tail', async () => {
+    const target = recordingTarget('ack-error');
+    const store = memoryOutboxStore();
+    const failure = new Error('delete did not confirm');
+    const remove = vi.spyOn(store, 'delete').mockRejectedValueOnce(failure);
+    const outbox = outboxes.attach('ack-error', store, { leaseMs: 60_000 });
+    try {
+      await outbox.in().send('ack-error', 'first', 1);
+      await outbox.in().send('ack-error', 'second', 2);
+      await assert.rejects(outbox.runOnce(), (error: unknown) => error === failure);
+      assert.equal(await outbox.runOnce(), 1);
+      assert.deepEqual(
+        target.sent.map((message) => message.destination),
+        ['first', 'second'],
+      );
+      assert.equal((await outbox.stats()).backlog, 1);
+    } finally {
+      remove.mockRestore();
+    }
+  });
+
+  test('[outbox-t61] a slow send cannot start an expired batch tail after another round takes it', async () => {
+    let wallMs = Date.now();
+    let elapsedMs = 0;
+    const wall = vi.spyOn(Date, 'now').mockImplementation(() => wallMs);
+    const elapsed = vi.spyOn(performance, 'now').mockImplementation(() => elapsedMs);
+    const oldStarted = Promise.withResolvers<undefined>();
+    const oldFinish = Promise.withResolvers<undefined>();
+    const newStarted = Promise.withResolvers<undefined>();
+    const newFinish = Promise.withResolvers<undefined>();
+    const sent: string[] = [];
+    outboxTargets.define('expired-tail', {
+      send: (message) => {
+        sent.push(message.destination);
+        if (sent.length === 1) {
+          oldStarted.resolve(undefined);
+          return oldFinish.promise;
+        }
+        if (sent.length === 3) {
+          newStarted.resolve(undefined);
+          return newFinish.promise;
+        }
+        return Promise.resolve();
+      },
+    });
+    const outbox = outboxes.attachMemory('expired-tail', { leaseMs: 100 });
+    try {
+      await outbox.in().send('expired-tail', 'first', 1);
+      await outbox.in().send('expired-tail', 'second', 2);
+      const old = outbox.runOnce();
+      await oldStarted.promise;
+      wallMs += 101;
+      elapsedMs += 101;
+      const replacement = outbox.runOnce();
+      await newStarted.promise;
+      oldFinish.resolve(undefined);
+      const oldCount = await old;
+      const beforeReplacementFinishes = [...sent];
+      newFinish.resolve(undefined);
+      assert.equal(await replacement, 2);
+      assert.equal(oldCount, 1);
+      assert.deepEqual(beforeReplacementFinishes, ['first', 'first', 'second']);
+      assert.equal((await outbox.stats()).backlog, 0);
+    } finally {
+      oldFinish.resolve(undefined);
+      newFinish.resolve(undefined);
+      wall.mockRestore();
+      elapsed.mockRestore();
+    }
+  });
+
+  test('[outbox-t56] the host passes a bounded share of the actual drain budget', async () => {
+    const stop = vi.spyOn(outboxes, 'stop').mockResolvedValueOnce(undefined);
+    try {
+      await new OutboxHost().stop({
+        stage: 'drain',
+        signal: new AbortController().signal,
+        timeoutMs: 200,
+      });
+      assert.deepEqual(stop.mock.calls, [[100]]);
+    } finally {
+      stop.mockRestore();
+    }
   });
 
   test('[outbox-t18] the relay loop sends a message without waiting for its interval', async () => {

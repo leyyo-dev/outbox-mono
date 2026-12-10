@@ -49,16 +49,16 @@ const log = logger.named('leyyo.outbox.OutboxRelay');
  *   round; nothing is counted. Any other failure counts an attempt and waits, doubling up to
  *   5 minutes; after `maxAttempts` the message is parked and logged as an error. A developer
  *   error or a client status (4xx) other than 408, 409, 423, 425 and 429 parks it at once.
- * - A round never looks at the stop signal between a send and its delete, so a sent message is
- *   never left claimed to be sent again; a message claimed but not sent is given back on a stop.
+ * - A round attempts to delete a sent message even during shutdown. A message claimed but not
+ *   sent is given back on a stop. A replacement claim can outlive a late send or delete.
  * - Delivery is at least once.
  * @internal
  */
 export class OutboxRelay {
-  private readonly _id = randomUUID();
   private _running: Promise<void> | undefined;
   private _roundAbort: AbortController | undefined;
   private _isStopping = false;
+  private _restartRequested = false;
   private _wake: (() => void) | undefined;
   /** A wake that came while no wait ran (during a round): the next wait is skipped. */
   private _isWoken = false;
@@ -80,28 +80,52 @@ export class OutboxRelay {
    * Sends one batch of the messages that are due and answers how many it sent. An unavailable
    * target stops the batch and is thrown; the signal stops the round at its next boundary.
    */
-  async runOnce(signal?: AbortSignal): Promise<number> {
+  runOnce(signal?: AbortSignal): Promise<number> {
+    return this._runRound(signal);
+  }
+
+  private async _runRound(signal?: AbortSignal, deadlineMs?: number): Promise<number> {
     signal?.throwIfAborted();
-    const rows = await this._store.claim(this._id, this._batchSize(), this._leaseMs());
+    const owner = randomUUID();
+    const leaseMs = Math.floor(this._leaseMs());
+    // Start the local budget before claim. A store can acquire the first row before claim returns.
+    const leaseDeadline = performance.now() + leaseMs;
+    const rows = await this._store.claim(owner, this._batchSize(), leaseMs);
     let sent = 0;
     for (const [index, row] of rows.entries()) {
-      if (signal?.aborted === true) {
-        // Not sent yet: give the claims back, so another relay takes them at once.
-        await this._releaseAll(rows.slice(index));
-        signal.throwIfAborted();
+      if (
+        signal?.aborted === true ||
+        performance.now() >= leaseDeadline ||
+        (deadlineMs !== undefined && Date.now() >= deadlineMs)
+      ) {
+        // Give back the unsent claims so another round can take them immediately.
+        await this._releaseAll(rows.slice(index), owner);
+        signal?.throwIfAborted();
+        return sent;
       }
       // From here on the round finishes this message before it looks at the signal again.
       try {
         await this._send(row);
       } catch (e) {
         if (e instanceof ServiceUnavailableError) {
-          await this._releaseAll(rows.slice(index));
+          await this._releaseAll(rows.slice(index), owner);
           throw e;
         }
-        await this._failed(row, e);
+        await this._failed(row, e, owner);
         continue;
       }
-      await this._store.delete(row.id, this._id);
+      try {
+        if (!(await this._store.delete(row.id, owner))) {
+          log.warn('an outbox message was sent after its claim was replaced', {
+            outbox: this._outbox,
+            id: row.id,
+          });
+        }
+      } catch (e) {
+        // Leave the uncertain acknowledgement to its lease, but free claims that never sent.
+        await this._releaseAll(rows.slice(index + 1), owner);
+        throw e;
+      }
       outboxMetrics.finished(this._outbox, row.target, 'sent');
       sent++;
     }
@@ -110,15 +134,16 @@ export class OutboxRelay {
 
   /**
    * Runs batches until one sends fewer than the batch size, without a loop of its own; for a
-   * platform cron. No batch starts after `deadline`. Sends nothing while the loop runs.
+   * platform cron. No send starts after `deadline`. An active send can finish and be acknowledged.
    */
   async tick(deadline?: Date): Promise<number> {
     if (this._running !== undefined) {
       return 0;
     }
     let sent = 0;
-    while (deadline === undefined || Date.now() < deadline.getTime()) {
-      const count = await this.runOnce();
+    const deadlineMs = deadline?.getTime();
+    while (deadlineMs === undefined || Date.now() < deadlineMs) {
+      const count = await this._runRound(undefined, deadlineMs);
       sent += count;
       if (count < this._batchSize()) {
         break;
@@ -130,8 +155,10 @@ export class OutboxRelay {
   /** Runs rounds until `stop`; a failed round is logged and tried again after the interval. */
   start(): void {
     if (this._running !== undefined) {
+      this._restartRequested = this._isStopping;
       return;
     }
+    this._restartRequested = false;
     this._isStopping = false;
     const controller = new AbortController();
     this._roundAbort = controller;
@@ -146,23 +173,29 @@ export class OutboxRelay {
       .finally(() => {
         this._running = undefined;
         this._roundAbort = undefined;
+        if (this._restartRequested) {
+          this.start();
+        }
       });
   }
 
   /**
-   * Stops after the running round; a wait between two rounds ends at once. A round that outlasts
-   * `timeoutMs` is aborted at its next boundary, and the claims it holds end with their lease.
+   * Stops starting sends at the next message boundary and wakes an idle loop. The active send
+   * may settle within `timeoutMs`; claims that cannot be released end with their lease.
    */
   async stop(timeoutMs?: number): Promise<void> {
+    this._restartRequested = false;
     this._isStopping = true;
+    this._roundAbort?.abort();
     this.wake();
     const running = this._running;
     if (running === undefined) {
       return;
     }
-    this._emitStopped();
+    if (this._startedAtMs !== undefined) {
+      this._emitStopped();
+    }
     if (timeoutMs !== undefined && (await timeLimits.outlasts(running, timeoutMs))) {
-      this._roundAbort?.abort();
       log.warn('an outbox round did not stop in time', { outbox: this._outbox, timeoutMs });
       return;
     }
@@ -235,10 +268,10 @@ export class OutboxRelay {
   }
 
   /** Gives claims back after a stop or an unavailable target. */
-  private async _releaseAll(rows: readonly OutboxRow[]): Promise<void> {
+  private async _releaseAll(rows: readonly OutboxRow[], owner: string): Promise<void> {
     for (const row of rows) {
       try {
-        await this._store.release(row.id, this._id);
+        await this._store.release(row.id, owner);
       } catch (e) {
         // It ends with its lease.
         log.warn('a claim of an outbox message could not be given back', BaseError.cast(e), {
@@ -250,7 +283,7 @@ export class OutboxRelay {
   }
 
   /** Counts a failure: the message waits before its next try, or is parked after the last one. */
-  private async _failed(row: OutboxRow, error: unknown): Promise<void> {
+  private async _failed(row: OutboxRow, error: unknown, owner: string): Promise<void> {
     const attempts = row.attempts + 1;
     const maxAttempts = Math.max(1, this._options.maxAttempts ?? this._settings().maxAttempts);
     const retryMs = Math.max(0, this._options.retryMs ?? this._settings().retryMs);
@@ -273,7 +306,7 @@ export class OutboxRelay {
           attempts,
         );
     try {
-      await this._store.fail(row.id, this._id, {
+      await this._store.fail(row.id, owner, {
         attempts,
         name,
         ...(retryAfterMs === undefined ? {} : { retryAfterMs }),

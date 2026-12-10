@@ -22,9 +22,11 @@ const log = logger.named('leyyo.outbox.OutboxHost');
  */
 @Injectable()
 export class OutboxHost {
+  private _generation = 0;
   /** Opens the stores now, starts the relays after the activation. */
   @OnServe()
   async start(call?: HookCall): Promise<void> {
+    const generation = ++this._generation;
     const outcome = call?.activationOutcome;
     if (outcome === undefined) {
       await outboxes.start();
@@ -32,10 +34,13 @@ export class OutboxHost {
     }
     // The stores open inside the start, so a store that cannot open fails it; only the relays wait.
     await outboxes.open();
+    if (generation !== this._generation) {
+      return;
+    }
     backgroundWork.defer(
       outcome
         .then(async (isActive) => {
-          if (isActive) {
+          if (isActive && generation === this._generation && !call?.signal.aborted) {
             await outboxes.start();
           }
         })
@@ -47,7 +52,12 @@ export class OutboxHost {
 
   /** Stops the relays. */
   @OnDrain({ timeoutMs: DRAIN_MS })
-  async stop(): Promise<void> {
-    await outboxes.stop(DRAIN_MS);
+  async stop(call?: HookCall): Promise<void> {
+    this._generation++;
+    const timeoutMs =
+      call === undefined
+        ? DRAIN_MS
+        : Math.max(1, Math.min(DRAIN_MS, Math.floor(call.timeoutMs / 2)));
+    await outboxes.stop(timeoutMs);
   }
 }

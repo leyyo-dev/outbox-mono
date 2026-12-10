@@ -1,4 +1,4 @@
-import { DeveloperError } from '@leyyo/core';
+import { BaseError, DeveloperError, logger } from '@leyyo/core';
 import type {
   OutboxDraft,
   OutboxRow,
@@ -7,6 +7,8 @@ import type {
   OutboxTransaction,
 } from '@leyyo/outbox';
 import type { SqlBase, SqlExecutor, SqlResult } from '@leyyo/sql';
+
+const log = logger.named('leyyo.outbox.SqlStore');
 
 /** The table of an outbox when its options name none. */
 export const OUTBOX_SQL_TABLE = 'leyyo_outbox';
@@ -148,7 +150,7 @@ export class OutboxSqlStore implements OutboxStore {
    */
   async write(tx: OutboxTransaction | undefined, drafts: readonly OutboxDraft[]): Promise<void> {
     const { db, dialect } = await this._resolve();
-    const executor = tx === undefined ? db : this._executorOf(tx);
+    const executor = tx === undefined ? db : await this._executorOf(db, tx);
     const p = (index: number): string => dialect.param(index);
     const params: unknown[] = [];
     const rows = drafts.map((draft) => {
@@ -186,12 +188,22 @@ export class OutboxSqlStore implements OutboxStore {
     const claimed: OutboxRow[] = [];
     for (const raw of found.rows) {
       const id = String(raw['id']);
-      const taken = await db.execute(
-        `UPDATE ${t} SET claimed_by = ${p(1)}, claimed_until = ${now} + ${p(2)} WHERE id = ${p(3)} AND parked_at IS NULL AND (claimed_until IS NULL OR claimed_until <= ${now})`,
-        [owner, Math.max(1, Math.floor(leaseMs)), id],
-      );
+      const attempts = Number(raw['attempts'] ?? 0);
+      const taken = await db
+        .execute(
+          `UPDATE ${t} SET claimed_by = ${p(1)}, claimed_until = ${now} + ${p(2)} WHERE id = ${p(3)} AND attempts = ${p(4)} AND parked_at IS NULL AND (retry_at IS NULL OR retry_at <= ${now}) AND (claimed_until IS NULL OR claimed_until <= ${now})`,
+          [owner, Math.max(1, Math.floor(leaseMs)), id, attempts],
+        )
+        .catch(async (error: unknown) => {
+          // The current update may have committed even if the driver lost its response.
+          await this._releasePartialClaim(db, dialect, owner, [
+            ...claimed.map((row) => row.id),
+            id,
+          ]);
+          throw error;
+        });
       if (taken.affected !== 1) {
-        // Another relay took it meanwhile.
+        // Another relay changed the row after selection, or it is no longer due.
         continue;
       }
       claimed.push({
@@ -202,10 +214,31 @@ export class OutboxSqlStore implements OutboxStore {
         payload: String(raw['payload']),
         orderKey: this._textOf(raw['order_key']),
         correlationId: this._textOf(raw['correlation_id']),
-        attempts: Number(raw['attempts'] ?? 0),
+        attempts,
       });
     }
     return claimed;
+  }
+
+  private async _releasePartialClaim(
+    db: SqlBase,
+    dialect: SqlDialect,
+    owner: string,
+    ids: readonly string[],
+  ): Promise<void> {
+    const placeholders = ids.map((_id, index) => dialect.param(index + 2)).join(', ');
+    try {
+      await db.execute(
+        `UPDATE ${this._table} SET claimed_by = NULL, claimed_until = NULL WHERE claimed_by = ${dialect.param(1)} AND id IN (${placeholders})`,
+        [owner, ...ids],
+      );
+    } catch (e) {
+      // If the database is still unavailable, these claims can be recovered after expiry.
+      log.warn('a partial SQL outbox claim could not be released', BaseError.cast(e), {
+        outbox: this._outbox,
+        claims: ids.length,
+      });
+    }
   }
 
   /**
@@ -278,20 +311,31 @@ export class OutboxSqlStore implements OutboxStore {
     return { db, dialect: this._dialect };
   }
 
-  /** The transaction of a write, which must run statements. */
-  private _executorOf(tx: OutboxTransaction): SqlExecutor {
-    if (typeof (tx as Partial<SqlExecutor>).execute !== 'function') {
-      throw new DeveloperError(
-        'leyyo.outbox.sql.invalid-transaction',
-        `The outbox ${this._outbox} writes only in a transaction of @leyyo/sql`,
-        {
-          outbox: this._outbox,
-          sql: this._sqlName,
-          fix: `Pass the tx of sqls.get('${this._sqlName}').transaction(async (tx) => ...), or the connection inside a @Transactional method.`,
-        },
-      );
+  /** Resolves the configured connection's current transaction without opening a new one. */
+  private async _executorOf(db: SqlBase, tx: OutboxTransaction): Promise<SqlExecutor> {
+    // SQL joins the current scope before consulting the retry signal. Without that scope,
+    // a pre-aborted signal prevents opening or borrowing a connection.
+    const noScope = AbortSignal.abort();
+    const active = await db
+      .transaction((current) => Promise.resolve(current), { signal: noScope })
+      .catch((error: unknown) => {
+        if (error !== noScope.reason) {
+          throw error;
+        }
+        return undefined;
+      });
+    if (active !== undefined && (tx === active || tx === db)) {
+      return active;
     }
-    return tx as SqlExecutor;
+    throw new DeveloperError(
+      'leyyo.outbox.sql.invalid-transaction',
+      `The outbox ${this._outbox} needs the active transaction of SQL connection ${this._sqlName}`,
+      {
+        outbox: this._outbox,
+        sql: this._sqlName,
+        fix: `Pass the tx of sqls.get('${this._sqlName}').transaction(async (tx) => ...), or pass that connection inside its @Transactional method.`,
+      },
+    );
   }
 
   private _dialectOf(tech: string): SqlDialect {
