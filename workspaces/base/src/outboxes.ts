@@ -360,7 +360,7 @@ class OutboxesImpl implements Outboxes {
           outbox: outbox.name,
           environment,
           hint: 'A memory outbox loses the messages it holds when the pod dies, so it runs outside development and test only with a stated reason.',
-          fix: `Attach a store (OutboxSql.create('${outbox.name}').configure({ sql: 'main' }).attach()), or state why memory is fine: attachMemory('${outbox.name}', { memory: { reason: '...' } }) or OUTBOX_MEMORY_REASON.`,
+          fix: `For an application that runs one pod, state why memory is fine; one line is enough:\nOUTBOX_MEMORY_REASON='one pod'\n(or attachMemory('${outbox.name}', { memory: { reason: 'one pod' } })). With several pods, attach a shared store: OutboxSql.create('${outbox.name}').configure({ sql: 'main' }).attach().`,
         },
       );
     }

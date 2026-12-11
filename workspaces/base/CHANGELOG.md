@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.9 (2026-12-11)
+
+memory refusal: the fix leads with the one-line reason for a single-pod application, the shared store second (common-1872)
+
 ## 2.0.8 (2026-12-11)
 
 outbox: changelogs say how to upgrade a 0.1.4 table and that the writer wakes its relay at commit
