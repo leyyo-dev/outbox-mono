@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1 (2026-12-11)
+
+outbox: document store, service column, postgres wake-up, several rows per key
+
 ## 2.0.0 (2026-12-07)
 
 Make the outbox stable, fail a write that makes a refused memory outbox

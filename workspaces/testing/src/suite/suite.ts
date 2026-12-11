@@ -125,13 +125,19 @@ export function outboxStoreSuite(name: string, open: () => Promise<OutboxSuiteSu
       const first = outboxDraft({ orderKey: 'k1', destination: 'first' });
       await write(subject, first, outboxDraft({ orderKey: 'k1', destination: 'second' }));
       await write(subject, outboxDraft({ orderKey: 'k2', destination: 'other' }));
-      const claimed = await subject.store.claim('relay-1', 10, LEASE_MS);
+      const held = await subject.store.claim('relay-1', 1, LEASE_MS);
+      assert.deepEqual(
+        held.map((r) => r.destination),
+        ['first'],
+      );
+      const claimed = await subject.store.claim('relay-2', 10, LEASE_MS);
       assert.deepEqual(
         claimed.map((r) => r.destination),
-        ['first', 'other'],
+        ['other'],
+        'a claimed one holds its key',
       );
       await subject.store.release(first.id, 'relay-1');
-      await subject.store.claim('relay-1', 10, LEASE_MS);
+      await subject.store.claim('relay-1', 1, LEASE_MS);
       await subject.store.fail(first.id, 'relay-1', { attempts: 10, name: 'TypeError' });
       assert.deepEqual(
         await subject.store.claim('relay-1', 10, LEASE_MS),
@@ -145,13 +151,79 @@ export function outboxStoreSuite(name: string, open: () => Promise<OutboxSuiteSu
       const subject = await open();
       const first = outboxDraft({ orderKey: 'k1', destination: 'first' });
       await write(subject, first, outboxDraft({ orderKey: 'k1', destination: 'second' }));
-      await subject.store.claim('relay-1', 10, LEASE_MS);
+      await subject.store.claim('relay-1', 1, LEASE_MS);
       await subject.store.delete(first.id, 'relay-1');
       const next = await subject.store.claim('relay-1', 10, LEASE_MS);
       assert.deepEqual(
         next.map((r) => r.destination),
         ['second'],
       );
+    });
+
+    test('[outbox-t90] a claim takes every due message of a key in order, up to its limit', async () => {
+      const subject = await open();
+      await write(
+        subject,
+        outboxDraft({ orderKey: 'k1', destination: 'a' }),
+        outboxDraft({ orderKey: 'k1', destination: 'b' }),
+        outboxDraft({ orderKey: 'k2', destination: 'x' }),
+        outboxDraft({ orderKey: 'k1', destination: 'c' }),
+      );
+      const first = await subject.store.claim('relay-1', 2, LEASE_MS);
+      assert.deepEqual(
+        first.map((r) => r.destination),
+        ['a', 'b'],
+      );
+      const second = await subject.store.claim('relay-2', 10, LEASE_MS);
+      assert.deepEqual(
+        second.map((r) => r.destination),
+        ['x'],
+        'c waits behind the claimed ones of its key',
+      );
+      for (const row of first) {
+        assert.equal(await subject.store.delete(row.id, 'relay-1'), true);
+      }
+      const third = await subject.store.claim('relay-1', 10, LEASE_MS);
+      assert.deepEqual(
+        third.map((r) => r.destination),
+        ['c'],
+      );
+    });
+
+    test('[outbox-t91] a message of a key that waits for its retry holds the later ones', async () => {
+      const subject = await open();
+      const first = outboxDraft({ orderKey: 'k1', destination: 'first' });
+      const second = outboxDraft({ orderKey: 'k1', destination: 'second' });
+      await write(subject, first, second);
+      const claimed = await subject.store.claim('relay-1', 10, LEASE_MS);
+      assert.deepEqual(
+        claimed.map((r) => r.destination),
+        ['first', 'second'],
+      );
+      // What the relay does when the first one fails: it counts it and gives the second back.
+      await subject.store.fail(first.id, 'relay-1', {
+        attempts: 1,
+        name: 'TypeError',
+        retryAfterMs: LEASE_MS,
+      });
+      await subject.store.release(second.id, 'relay-1');
+      assert.deepEqual(await subject.store.claim('relay-2', 10, LEASE_MS), []);
+      assert.deepEqual(await subject.store.stats(), { backlog: 2, parked: 0 });
+    });
+
+    test('[outbox-t92] a parked message holds the later ones of its key; others go', async () => {
+      const subject = await open();
+      const first = outboxDraft({ orderKey: 'k1', destination: 'first' });
+      await write(subject, first, outboxDraft({ orderKey: 'k1', destination: 'second' }));
+      await write(subject, outboxDraft({ destination: 'free' }));
+      await subject.store.claim('relay-1', 1, LEASE_MS);
+      await subject.store.fail(first.id, 'relay-1', { attempts: 10, name: 'TypeError' });
+      const claimed = await subject.store.claim('relay-1', 10, LEASE_MS);
+      assert.deepEqual(
+        claimed.map((r) => r.destination),
+        ['free'],
+      );
+      assert.deepEqual(await subject.store.stats(), { backlog: 2, parked: 1 });
     });
 
     test('[outbox-t35] of many relays claiming at once, each message goes to one', async () => {

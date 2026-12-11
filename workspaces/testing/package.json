@@ -1,6 +1,6 @@
 {
   "name": "@leyyo/outbox-testing",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "The shared tests of the outbox stores of the Leyyo platform, on Vitest (outboxStoreSuite), and drafts to write in tests: a dev dependency of tests, never of production code",
   "keywords": [
     "leyyo",
@@ -61,12 +61,12 @@
     "x:type": "tsc --noEmit"
   },
   "peerDependencies": {
-    "@leyyo/core": "^2.0.168",
+    "@leyyo/core": "^2.0.185",
     "@leyyo/outbox": "^2.0.0",
     "vitest": "^5.0.0"
   },
   "devDependencies": {
-    "@leyyo/core": "^2.0.168",
+    "@leyyo/core": "^2.0.185",
     "@leyyo/outbox": "*",
     "@leyyo/test": "^2.0.36"
   }

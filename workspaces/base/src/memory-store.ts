@@ -82,18 +82,18 @@ class OutboxMemoryStore implements OutboxStore {
     const claimed: OutboxRow[] = [];
     for (const entry of ordered) {
       const key = entry.draft.orderKey;
-      const isBlocked = key !== undefined && blocked.has(key);
-      if (key !== undefined) {
-        // Every unsent message holds the later ones of its key back, parked ones included.
-        blocked.add(key);
-      }
-      if (claimed.length >= limit || isBlocked || entry.isParked) {
-        continue;
-      }
-      if (entry.retryAt !== undefined && entry.retryAt > now) {
-        continue;
-      }
-      if (entry.claimedUntil !== undefined && entry.claimedUntil > now) {
+      const isDue =
+        claimed.length < limit &&
+        (key === undefined || !blocked.has(key)) &&
+        !entry.isParked &&
+        (entry.retryAt === undefined || entry.retryAt <= now) &&
+        (entry.claimedUntil === undefined || entry.claimedUntil <= now);
+      if (!isDue) {
+        if (key !== undefined) {
+          // An unsent message not claimed now holds the later ones of its key, parked ones too;
+          // one claimed now lets them follow in the same claim (outbox-89).
+          blocked.add(key);
+        }
         continue;
       }
       entry.claimedBy = owner;

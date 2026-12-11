@@ -159,6 +159,32 @@ describe('outbox', () => {
     testMatch.same(await outbox.stats(), { backlog: 2, parked: 0 });
   });
 
+  test('[outbox-t93] after a message of a key fails, the round gives back the later ones of its key', async () => {
+    const attempted: string[] = [];
+    let isFirstRefused = true;
+    outboxTargets.define('keyed', {
+      send: (message) => {
+        attempted.push(message.destination);
+        if (message.destination === 'first' && isFirstRefused) {
+          isFirstRefused = false;
+          return Promise.reject(new TypeError('refused'));
+        }
+        return Promise.resolve();
+      },
+    });
+    const outbox = outboxes.attachMemory('keyed', { retryMs: 0 });
+    await outbox.in().send('keyed', 'first', 1, { orderKey: 'order-1' });
+    await outbox.in().send('keyed', 'second', 2, { orderKey: 'order-1' });
+    await outbox.in().send('keyed', 'other', 3);
+    // One claim holds both messages of the key; the failed first one keeps the second back.
+    assert.equal(await outbox.runOnce(), 1);
+    testMatch.same(attempted, ['first', 'other']);
+    // The second was given back uncounted: both go in the next round, in order.
+    assert.equal(await outbox.runOnce(), 2);
+    testMatch.same(attempted, ['first', 'other', 'first', 'second']);
+    testMatch.same(await outbox.stats(), { backlog: 0, parked: 0 });
+  });
+
   test('[outbox-t11] an unavailable target stops the round and counts no failure', async () => {
     const target = recordingTarget();
     const outbox = outboxes.get();
@@ -505,6 +531,30 @@ describe('outbox', () => {
       assert.deepEqual(sent, ['first', 'second']);
     } finally {
       clock.mockRestore();
+    }
+  });
+
+  test('[outbox-t70] the commit of a write wakes the relay of the pod; it does not wait for its next round', async () => {
+    config.load({ sources: [testTool.source()] });
+    const target = recordingTarget('awake');
+    // A store attached with attach(), as an SQL one is: it does not wake the relay itself.
+    const outbox = outboxes.attach('awake', memoryOutboxStore(), { intervalMs: 60_000 });
+    await outboxes.start();
+    try {
+      await testTool.settle(20);
+      const tx = new FakeTransaction();
+      await outbox.in(tx).send('awake', 'first', 1);
+      await outbox.in(tx).send('awake', 'second', 2);
+      tx.commit();
+      await testTool.until(() => target.sent.length === 2, { timeoutMs: 500 });
+      await outbox.in().send('awake', 'third', 3);
+      await testTool.until(() => target.sent.length === 3, { timeoutMs: 500 });
+      assert.deepEqual(
+        target.sent.map((m) => m.destination),
+        ['first', 'second', 'third'],
+      );
+    } finally {
+      await outboxes.stop();
     }
   });
 

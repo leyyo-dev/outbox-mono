@@ -113,6 +113,10 @@ const log = logger.named('leyyo.outbox.outboxes');
 
 class OutboxImpl implements Outbox {
   readonly relay: OutboxRelay;
+  /** Wakes the relay; one function per outbox, so one commit wakes it once (outbox-64). */
+  private readonly _wakeRelay = (): void => {
+    this.relay.wake();
+  };
 
   constructor(
     readonly name: string,
@@ -128,7 +132,8 @@ class OutboxImpl implements Outbox {
   }
 
   in(tx?: OutboxTransaction): OutboxWriter {
-    return new OutboxWriterImpl(this.store, tx);
+    // A memory store wakes the relay itself when it keeps a message.
+    return new OutboxWriterImpl(this.store, tx, this.isMemory ? undefined : this._wakeRelay);
   }
 
   runOnce(): Promise<number> {
@@ -318,7 +323,7 @@ class OutboxesImpl implements Outboxes {
     if (!outbox.isMemory && !isOnStart && (await outbox.store.hasSchema?.()) === false) {
       throw new DeveloperError(
         'leyyo.outbox.missing-table',
-        `The table of the outbox ${outbox.name} is missing in its store ${outbox.store.name}`,
+        `The table of the outbox ${outbox.name} is missing or outdated in its store ${outbox.store.name}`,
         {
           outbox: outbox.name,
           store: outbox.store.name,

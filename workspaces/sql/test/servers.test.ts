@@ -71,10 +71,13 @@ async function runOn(db: SqlBase): Promise<{ sent: string[]; stats: OutboxStats 
     Promise.resolve(db),
   );
   assert.equal(await never.hasSchema(), false);
+  // A dry run plans the table only while it is missing (outbox-63).
+  assert.ok((await never.planSchema()).length > 0);
   await outboxes.applySchema();
   await outboxes.applySchema();
   const made = new OutboxSqlStore('orders', 'main', TABLE, () => Promise.resolve(db));
   assert.equal(await made.hasSchema(), true);
+  assert.deepEqual(await made.planSchema(), []);
   const outbox = outboxes.get('orders');
   await db.transaction(async (tx) => {
     await outbox.in(tx).send('fake', 'first', 1, { orderKey: 'order-1' });

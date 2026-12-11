@@ -1,12 +1,25 @@
-import { afterEach, describe, onTestFinished, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, onTestFinished, test, vi } from 'vitest';
 import { strict as assert } from 'node:assert';
 import { testMatch, testTool } from '@leyyo/core/testing';
 import { config, connections, DeveloperError, testResets } from '@leyyo/core';
-import { OutboxHost, outboxes, outboxTargets, type OutboxMessage } from '@leyyo/outbox';
+import {
+  OutboxHost,
+  outboxes,
+  outboxTargets,
+  type OutboxDraft,
+  type OutboxMessage,
+} from '@leyyo/outbox';
 import { OUTBOX_SQL_TABLE, OutboxSql } from '@leyyo/outbox-sql';
 import { sqls } from '@leyyo/sql';
 import { SqlSqlite } from '@leyyo/sql-sqlite';
 import { OutboxSqlStore } from '../src/sql-store.ts';
+
+beforeEach(() => {
+  // The store reads OutboxSqlConfig at first use; outside a lifecycle the tests load the config.
+  if (!config.isLoaded) {
+    config.load({ sources: [testTool.source({})] });
+  }
+});
 
 afterEach(async () => {
   for (const db of sqls.list()) {
@@ -327,5 +340,80 @@ describe('outbox on SQL', () => {
     assert.equal(await store.hasSchema(), false);
     await store.applySchema();
     assert.equal(await store.hasSchema(), true);
+  });
+
+  test('[outbox-t71] two applications on one table relay and count only their own rows', async () => {
+    const db = await database();
+    const source = (): Promise<SqlSqlite> => Promise.resolve(db);
+    const billing = new OutboxSqlStore('main', 'main', OUTBOX_SQL_TABLE, source, () => 'billing');
+    const orders = new OutboxSqlStore('main', 'main', OUTBOX_SQL_TABLE, source, () => 'orders');
+    await billing.applySchema();
+    const draft = (id: string, orderKey?: string): OutboxDraft => ({
+      id,
+      target: 'fake',
+      connection: 'main',
+      destination: id,
+      payload: '1',
+      orderKey,
+      correlationId: undefined,
+    });
+    await billing.write(undefined, [draft('00000000-0000-4000-8000-000000000001', 'k')]);
+    await orders.write(undefined, [
+      draft('00000000-0000-4000-8000-000000000002', 'k'),
+      draft('00000000-0000-4000-8000-000000000003'),
+    ]);
+    // The key `k` of billing does not hold back the message of `k` of orders.
+    testMatch.same(
+      (await orders.claim('relay-o', 10, 60_000)).map((r) => r.destination),
+      ['00000000-0000-4000-8000-000000000002', '00000000-0000-4000-8000-000000000003'],
+    );
+    testMatch.same(
+      (await billing.claim('relay-b', 10, 60_000)).map((r) => r.destination),
+      ['00000000-0000-4000-8000-000000000001'],
+    );
+    testMatch.same(await billing.stats(), { backlog: 1, parked: 0 });
+    testMatch.same(await orders.stats(), { backlog: 2, parked: 0 });
+  });
+
+  test('[outbox-t72] the schema step adds the column of the application to a table made before it', async () => {
+    const db = await database();
+    await db.execute(
+      `CREATE TABLE ${OUTBOX_SQL_TABLE} (seq INTEGER PRIMARY KEY AUTOINCREMENT, id VARCHAR(36) NOT NULL UNIQUE, outbox VARCHAR(63) NOT NULL, target VARCHAR(63) NOT NULL, connection VARCHAR(255) NOT NULL, destination VARCHAR(255) NOT NULL, payload TEXT NOT NULL, order_key VARCHAR(255), correlation_id VARCHAR(255), created_at BIGINT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, retry_at BIGINT, parked_at BIGINT, failure VARCHAR(255), claimed_by VARCHAR(36), claimed_until BIGINT)`,
+    );
+    const store = new OutboxSqlStore('orders', 'main', OUTBOX_SQL_TABLE, () => Promise.resolve(db));
+    assert.equal(await store.hasSchema(), false);
+    testMatch.same(await store.planSchema(), [
+      `ALTER TABLE ${OUTBOX_SQL_TABLE} ADD COLUMN service VARCHAR(255) NOT NULL DEFAULT ''`,
+    ]);
+    await store.applySchema();
+    await store.applySchema();
+    assert.equal(await store.hasSchema(), true);
+    testMatch.same(await store.planSchema(), []);
+  });
+
+  test('[outbox-t73] OUTBOX_SQL_TABLE names the table of an outbox whose code names none', async () => {
+    const db = await database();
+    recordingTarget();
+    config.load({ sources: [testTool.source({ OUTBOX_SQL_TABLE: 'billing_outbox' })] });
+    OutboxSql.create('orders').configure({ sql: 'main' }).attach();
+    await outboxes.applySchema();
+    await outboxes.get('orders').in().send('fake', 'a', 1);
+    const rows = await db.execute('SELECT outbox FROM billing_outbox');
+    assert.equal(rows.rows.length, 1);
+    const store = new OutboxSqlStore('orders', 'main', OUTBOX_SQL_TABLE, () => Promise.resolve(db));
+    assert.equal(await store.hasSchema(), false);
+  });
+
+  test('[outbox-t74] a table from the config that is not snake_case fails at its first use', async () => {
+    const db = await database();
+    const store = new OutboxSqlStore(
+      'orders',
+      'main',
+      () => 'Bad-Table',
+      () => Promise.resolve(db),
+    );
+    const error = await testTool.rejectionOf(store.hasSchema());
+    assert.ok(error instanceof DeveloperError);
+    assert.equal(error.code, 'leyyo.outbox.sql.invalid-table');
   });
 });

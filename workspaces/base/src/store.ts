@@ -43,7 +43,9 @@ export interface OutboxStats {
 /**
  * Where the messages of one outbox wait. Drivers implement it: `@leyyo/outbox-sql`, the memory
  * store of this package, a store of another area (leyyo/entity-mono). Every method is scoped to
- * the outbox the store was made for; several outboxes may share one table.
+ * the outbox the store was made for; several outboxes may share one table. A store whose table
+ * several applications may share (one database) also keeps the application that wrote each message
+ * and claims and counts only its own (`@leyyo/outbox-sql`, queue-291).
  *
  * Claims are atomic per message, also across pods: of many relays that claim a message at the
  * same moment, one gets it. Leases are counted by the store's clock where it has one.
@@ -64,14 +66,22 @@ export interface OutboxStore {
    */
   hasSchema?(): Promise<boolean>;
   /**
+   * Wakes the relay when a message of its outbox is committed on another pod (outbox-64): a store
+   * whose database pushes (PostgreSQL `LISTEN` in `@leyyo/outbox-sql`) calls `wake` for each, and
+   * the relay still polls at its interval. Called when the relay loop starts; the answer is called
+   * when the loop ends and releases what the store holds for it. A store that cannot leaves it out.
+   */
+  listen?(wake: () => void): () => Promise<void>;
+  /**
    * Writes messages in the caller's transaction (`undefined`: outside one, where the store allows
    * it), so they are committed or rolled back with the caller's data.
    */
   write(tx: OutboxTransaction | undefined, drafts: readonly OutboxDraft[]): Promise<void>;
   /**
    * Claims up to `limit` messages that are due, oldest first, for `owner` and `leaseMs`: not
-   * parked, past their retry time, not held by a lease that runs, and with no older unsent message
-   * of their order key.
+   * parked, past their retry time, not held by a lease that runs, and every older unsent message of
+   * their order key claimed in the same call (outbox-89). So a claim may take every due message of
+   * a key, in order, and a waiting, claimed or parked message holds the later ones of its key.
    */
   claim(owner: string, limit: number, leaseMs: number): Promise<readonly OutboxRow[]>;
   /** Deletes a sent message while `owner` holds it; `false` when it no longer does. */

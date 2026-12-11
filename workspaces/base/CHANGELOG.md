@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.7 (2026-12-11)
+
+outbox: document store, service column, postgres wake-up, several rows per key
+
 ## 2.0.6 (2026-12-10)
 
 outbox: stores open with the start checks (OnVerify), before any port is opened

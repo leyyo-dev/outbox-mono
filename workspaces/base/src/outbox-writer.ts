@@ -108,11 +108,22 @@ export interface OutboxWriter {
   ): Promise<string>;
 }
 
+/** The relays a transaction's commit wakes already: each once per transaction. */
+const WOKEN = new WeakMap<object, Set<() => void>>();
+
 /** @internal */
 export class OutboxWriterImpl implements OutboxWriter {
+  /**
+   * @param _store The store the messages are written to.
+   * @param _tx The caller's transaction, when the messages are written inside one.
+   * @param _wake Wakes the relay of this pod once the messages are in the store: after the commit
+   * of a transaction with `afterCommit` (a `@leyyo/sql` one), at once without a transaction
+   * (outbox-64). Without it the relay finds them at its next round.
+   */
   constructor(
     private readonly _store: OutboxStore,
     private readonly _tx: OutboxTransaction | undefined,
+    private readonly _wake?: () => void,
   ) {}
 
   publish(topic: string, data: unknown, options: OutboxPublishOptions = {}): Promise<string> {
@@ -200,6 +211,28 @@ export class OutboxWriterImpl implements OutboxWriter {
       correlationId: asl.correlationId,
     };
     await this._store.write(this._tx, [draft]);
+    this._wakeAfterCommit();
     return draft.id;
+  }
+
+  /** Wakes the relay after the commit, once per transaction, or now without one. */
+  private _wakeAfterCommit(): void {
+    const wake = this._wake;
+    if (wake === undefined) {
+      return;
+    }
+    const tx = this._tx;
+    if (tx === undefined) {
+      wake();
+      return;
+    }
+    const hooks = tx as { afterCommit?: unknown };
+    const woken = WOKEN.get(tx) ?? new Set<() => void>();
+    if (typeof hooks.afterCommit !== 'function' || woken.has(wake)) {
+      return;
+    }
+    woken.add(wake);
+    WOKEN.set(tx, woken);
+    (hooks.afterCommit as (work: () => void) => void).call(tx, wake);
   }
 }

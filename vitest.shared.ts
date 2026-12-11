@@ -57,6 +57,10 @@ export function defineLeyyoConfig(files: LeyyoTestFiles): ReturnType<typeof defi
         setupFiles: [fileURLToPath(new URL('vitest.setup.ts', import.meta.url))],
         reporters: ['tree'],
         environment: 'node',
+        // @leyyo/queue imports a package of this repository (@leyyo/outbox), so it goes through Vite
+        // too: loaded by Node, it would follow the source condition
+        // into the .ts files of the workspace, whose decorators Node cannot run.
+        server: { deps: { inline: [/\/node_modules\/@leyyo\/queue\//] } },
         globals: false,
         restoreMocks: true,
         coverage: {

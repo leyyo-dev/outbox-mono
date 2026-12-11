@@ -57,7 +57,16 @@ OutboxSql.create('billing').configure({ sql: 'billing', table: 'billing_outbox' 
 | ------------------------------- | -------------- | ---------------------------------------------------------------- |
 | `sql`                           |                | the connection of `@leyyo/sql` whose transactions carry the rows |
 | `table`                         | `leyyo_outbox` | the table; lowercase snake_case, several outboxes may share it   |
+| `service`                       | the app's name | the application's name in the rows; its relay claims only those  |
 | `batchSize`, `maxAttempts`, ... | the settings   | the relay of this outbox (see `@leyyo/outbox`)                   |
+
+The config `OUTBOX_SQL_*` (`OutboxSqlConfig`), read at the first use of a store, gives what the
+setup leaves out; the options in code win:
+
+| Key                  | Default                                   | What it does                                  |
+| -------------------- | ----------------------------------------- | --------------------------------------------- |
+| `OUTBOX_SQL_TABLE`   | `leyyo_outbox`                            | the table of every SQL outbox that names none |
+| `OUTBOX_SQL_SERVICE` | `systemInfo.serviceName` of `@leyyo/core` | the application's name in the rows it writes  |
 
 Write with `outboxes.get(name).in(tx)`, `tx` being the transaction of `sqls.get(sql).transaction`;
 without a transaction the row is written on its own. `tx` is a live transaction of that
@@ -75,6 +84,29 @@ with `leyyo.outbox.missing-table`, which names `leyyo run core.schema`, instead 
 write and every round of the relay (outbox-t68). Each row has a sequence number
 (an identity column, `AUTOINCREMENT`, `AUTO_INCREMENT`), so "oldest first" never depends on the
 clocks of the pods; leases and retry times use the database's clock.
+
+### Waking the relays of other pods
+
+The pod that writes wakes its own relay after the commit. On PostgreSQL the write also sends a
+`NOTIFY` on a channel named after the table, in the same statement, so it arrives at the commit
+and never on a rollback; every relay `LISTEN`s on it and wakes for its own outbox and service.
+A lost `LISTEN` is tried again (1 s, doubling up to 30 s). MySQL, SQL Server, Oracle and SQLite
+keep polling; `intervalMs` stays the fallback everywhere. The listener holds one connection of
+the pool.
+
+### Two applications on one database
+
+Each row keeps the application that wrote it (the column `service`), and a relay claims and counts
+only the rows of its own application: two services whose outbox `main` writes to the same
+`leyyo_outbox` never send each other's messages, and an order key holds back only the messages of
+its own application (queue-291). The name is `systemInfo.serviceName` of `@leyyo/core` (the package
+name without its scope), the same on every pod of the service. Rows wait under the name that wrote
+them: when a service is renamed while rows wait, set `OUTBOX_SQL_SERVICE` (or `service`) to the
+old name until they are sent. A deploy that wants a table per application sets `OUTBOX_SQL_TABLE`.
+
+A table made before the column has it added by the schema step (`ALTER TABLE ... ADD COLUMN
+service ... DEFAULT ''`); until then the start stops with `leyyo.outbox.missing-table`. Rows that
+were in it then carry an empty name, which only an outbox set up with `service: ''` claims.
 
 | Database   | Claims                                                          |
 | ---------- | --------------------------------------------------------------- |

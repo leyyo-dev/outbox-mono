@@ -42,7 +42,7 @@
 
 The outbox of the Leyyo platform: a message written in the transaction of the business data, sent to a broker, a queue or another target after the commit
 
-Workspaces (each versions on its own; base and testing stable, the SQL store an experimental driver):
+Workspaces (each versions on its own; base and testing stable, the SQL and document stores experimental drivers):
 
 - `workspaces/base`: `@leyyo/outbox`, the base package: `outboxes`, the relay, the targets (broker,
   queue), the memory outbox and the store contract (`x-be-component`).
@@ -50,6 +50,9 @@ Workspaces (each versions on its own; base and testing stable, the SQL store an 
   (`outboxStoreSuite`), a dev dependency of tests only (`x-be-component`).
 - `workspaces/sql`: `@leyyo/outbox-sql`, the store on a connection of `@leyyo/sql`: PostgreSQL,
   MySQL, SQLite (`x-be-component`).
+- `workspaces/document`: `@leyyo/outbox-document`, the store on a document store of
+  `@leyyo/document` with transactions: MongoDB, Couchbase, Cosmos DB, DynamoDB, Firestore
+  (`x-be-component`).
 
 The design is in [docs/design.md](docs/design.md).
 

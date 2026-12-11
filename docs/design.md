@@ -10,7 +10,7 @@ Before this repository two outboxes lived in other areas: `@leyyo/entity` kept t
 records in its own store, and `@leyyo/queue` kept jobs in a SQL table (`.outbox({ sql })`). The
 broker had none, though a publish that must follow a database write is its most common need. The
 outbox has nothing to do with records or queues: it is a table and a relay. This repository gives
-every area one engine; entity moves onto it last (entity-800).
+every area one engine; entity moved onto it last (entity-800, 2026-12-11).
 
 The queue moved on 2026-12-07: `add(queue, input, { tx })` of `@leyyo/queue` writes into an outbox
 of this area (`main`, or `.outbox('name')` of the queue's setup), so `@leyyo/queue` depends on
@@ -100,6 +100,13 @@ One engine, from the relays of queue and entity:
 - The order: messages go oldest first. A message with an `order_key` never goes while an older
   message of the same key is unsent (waiting, failed or parked), so the messages of one record keep
   their order; messages without a key pass each other.
+- A claim takes every due message of a key, in order (outbox-89, 2026-12-11): a message is
+  claimable when each older one of its key is claimed by the same call, so the second event of an
+  entity write no longer waits one `intervalMs`. A waiting, claimed or parked message holds the
+  later ones. After a message of a key fails in a round, the relay gives back the later ones of its
+  key unsent (no attempt counted), so they keep waiting behind it. The SQL store selects the rows
+  whose older rows of the key are all due and drops a key at the first row its update misses; the
+  document store counts the older messages of a key and compares with those it took.
 - An unavailable target (`ServiceUnavailableError`, 503) stops the round and gives the claim back;
   nothing is counted. Any other failure counts an attempt and waits (`retryMs`, doubled up to
   5 minutes through `retryTool`); after `maxAttempts` the message is parked and logged as an error.
@@ -138,8 +145,19 @@ previous round to settle, and a subsequent stop cancels that queued restart.
 - `@leyyo/outbox-sql` on a connection of leyyo/sql-mono: PostgreSQL, MySQL, SQLite (the dialects of
   queue-mono's outbox), the table made by the schema step `outbox` (`leyyo run core.schema`) or at
   start where `OUTBOX_SCHEMA_ON_START` / `SCHEMA_ON_START` says so.
-- `@leyyo/outbox-document` on leyyo/document-mono (outbox-5), in the write's transaction.
-- leyyo/entity-mono implements the contract on its own store (outbox-6, entity-800).
+- `@leyyo/outbox-document` on leyyo/document-mono (outbox-5): a document per message in the
+  write's `DocumentTransaction`; a driver without transactions is refused at attach (or at the
+  start when its store is attached later). The order comes from a counter document of the
+  collection (taken outside the transaction: a rollback leaves a gap), leases from the pod's clock;
+  a claim is a replace with the CAS of its read. Like the SQL store it keeps `service` per message
+  and reads `OUTBOX_DOCUMENT_COLLECTION` / `OUTBOX_DOCUMENT_SERVICE`.
+- `EntityOutboxStore` of `@leyyo/entity/outbox` (leyyo/entity-mono, entity-800, 2026-12-11) on the
+  outbox collection of the entity repositories, on every record store: the repositories write
+  their events in the record's transaction, and `EntityOutbox.create().configure({ broker })`
+  attaches it with a target of its own (`entity:<name>`). It keeps the entity's event shape and
+  its order (a record's unsent events by revision and seq, taken while each is due), counts leases by the record
+  store's clock and runs `outboxStoreSuite`. Unlike the SQL and document stores it keeps no
+  `service`: the outbox collection belongs to one service's record store.
 
 ## 7. Observability
 

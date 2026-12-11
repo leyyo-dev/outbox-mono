@@ -1,0 +1,5 @@
+{
+  "leyyo.outbox.sql.OutboxSqlConfig": "2.0.0",
+  "leyyo.outbox.sql.OutboxSqlConfig.service": "2.0.0",
+  "leyyo.outbox.sql.OutboxSqlConfig.table": "2.0.0"
+}

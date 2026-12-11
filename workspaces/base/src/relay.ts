@@ -45,6 +45,8 @@ const log = logger.named('leyyo.outbox.OutboxRelay');
  * Moves the committed messages of one outbox to their targets (design section 5): claims a batch,
  * sends each message in a context of the correlation id that wrote it, deletes it once sent.
  *
+ * - A claim may hold several messages of one order key, in order; after one of them fails, the
+ *   later ones of its key are given back unsent in that round, so they keep waiting behind it.
  * - An unavailable target (`ServiceUnavailableError`, 503) gives the claim back and stops the
  *   round; nothing is counted. Any other failure counts an attempt and waits, doubling up to
  *   5 minutes; after `maxAttempts` the message is parked and logged as an error. A developer
@@ -99,6 +101,9 @@ export class OutboxRelay {
     const leaseDeadline = performance.now() + leaseMs;
     const rows = await this._store.claim(owner, this._batchSize(), leaseMs);
     let sent = 0;
+    // Order keys with a message that failed in this round: their later messages are given back
+    // unsent, so they wait behind it (a claim may take several messages of one key, outbox-89).
+    const failedKeys = new Set<string>();
     for (const [index, row] of rows.entries()) {
       if (
         signal?.aborted === true ||
@@ -110,6 +115,10 @@ export class OutboxRelay {
         signal?.throwIfAborted();
         return { sent, isCut: true };
       }
+      if (row.orderKey !== undefined && failedKeys.has(row.orderKey)) {
+        await this._releaseAll([row], owner);
+        continue;
+      }
       // From here on the round finishes this message before it looks at the signal again.
       try {
         await this._send(row);
@@ -117,6 +126,9 @@ export class OutboxRelay {
         if (e instanceof ServiceUnavailableError) {
           await this._releaseAll(rows.slice(index), owner);
           throw e;
+        }
+        if (row.orderKey !== undefined) {
+          failedKeys.add(row.orderKey);
         }
         await this._failed(row, e, owner);
         continue;
@@ -172,15 +184,22 @@ export class OutboxRelay {
     this._roundAbort = controller;
     this._startedAtMs = Date.now();
     this._emitStarted();
+    // Ended in the `finally` of the loop, whichever way it ends (outbox-64).
+    const unlisten = this._listen();
     this._running = this._loop(controller.signal)
       .catch((e: unknown) => {
         log.error('the outbox relay stopped with an error', BaseError.cast(e), {
           outbox: this._outbox,
         });
       })
-      .finally(() => {
+      .finally(async () => {
         this._running = undefined;
         this._roundAbort = undefined;
+        await unlisten?.().catch((e: unknown) => {
+          log.warn('the outbox store could not stop listening', BaseError.cast(e), {
+            outbox: this._outbox,
+          });
+        });
         if (this._restartRequested) {
           this.start();
         }
@@ -210,6 +229,20 @@ export class OutboxRelay {
       return;
     }
     await running;
+  }
+
+  /** The store's push for this loop (`OutboxStore.listen`); a store that fails to set it up polls. */
+  private _listen(): (() => Promise<void>) | undefined {
+    try {
+      return this._store.listen?.(() => {
+        this.wake();
+      });
+    } catch (e) {
+      log.warn('the outbox store could not listen; the relay polls', BaseError.cast(e), {
+        outbox: this._outbox,
+      });
+      return undefined;
+    }
   }
 
   /** Ends the wait between two rounds at once, so a message written now goes without delay. */

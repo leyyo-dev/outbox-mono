@@ -22,7 +22,7 @@ afterEach(async () => {
 
 describe('outbox targets', () => {
   test('[outbox-t40] an emitted webhook is kept once in the webhook store, keyed by its outbox id', async () => {
-    webhooks.use(memoryWebhookStore());
+    webhooks.attach('main', memoryWebhookStore());
     const outbox = outboxes.get();
     const id = await outbox
       .in()
@@ -42,7 +42,7 @@ describe('outbox targets', () => {
   });
 
   test('[outbox-t41] a webhook with a key of its own is emitted under that key', async () => {
-    webhooks.use(memoryWebhookStore());
+    webhooks.attach('main', memoryWebhookStore());
     const outbox = outboxes.get();
     await outbox
       .in()

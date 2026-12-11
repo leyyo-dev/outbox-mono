@@ -110,6 +110,9 @@ OutboxSql.create('billing').configure({ sql: 'billing', batchSize: 50, maxAttemp
   never send one message at once. No leader is elected.
 - Messages go oldest first. A message with an order key (the `key` of `publish`, the `orderKey` of
   `enqueue`, `emit`, `call` and `send`) waits while an older message of its key is unsent, parked ones included.
+  One claim takes the due messages of a key together, in order, so the events of one write go in
+  one round; when one of them fails, the round gives the later ones of its key back unsent, and
+  they wait behind it.
 - A target that answers `ServiceUnavailableError` (503) stops the round and gives the claims back;
   nothing is counted. Any other failure waits `retryMs`, doubled up to 5 minutes, and parks the
   message after `maxAttempts`. A `DeveloperError` (a mistake in the code or its setup, such as an invalid
@@ -179,6 +182,14 @@ The options of `attach` (`batchSize`, `intervalMs`, ...) override the settings f
 
 A round that runs out of its lease (`leaseMs`) gives the rest of its claims back; when it sent
 something, the next round runs at once instead of after `intervalMs` (outbox-t67).
+
+A write wakes the relay of its pod once it is in the store: after the commit of its transaction
+(`afterCommit` of a `@leyyo/sql` transaction, once per transaction and outbox), at once without a
+transaction (outbox-t70). The message goes out within the time of one round instead of waiting up
+to `intervalMs`. The relays of other pods still find it at their next round.
+
+`leyyo run core.schema --dry-run` lists the statements of a missing table, and `outbox --dry-run:
+up to date` when the SQL store finds it (outbox-63).
 
 The schema step `outbox` (`leyyo run core.schema`) makes the tables of every outbox. A store that can
 tell (`hasSchema` of `OutboxStore`, the SQL store) is asked at a start that does not make them, and

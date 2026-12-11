@@ -25,8 +25,8 @@ typed by hand: `@Fqn(FQN)`, `@ErrorDef(FQN, { ... })` and `@Config(FQN, ...)` ad
 
 - Vitest; tests live in each package's `test/` folder as `*.test.ts`. Every test name starts with its
   id, `[outbox-t12] ...`, taken with `node commands/next-id.cjs outbox N --kind t` in leyyo/common-mono.
-- The shared store suite (`outboxStoreSuite` of `@leyyo/outbox-testing/suite`) runs on memory and
-  SQLite always, on PostgreSQL and MySQL when their keys are set (`SQL_POSTGRES_*`, `SQL_MYSQL_*`;
+- The shared store suite (`outboxStoreSuite` of `@leyyo/outbox-testing/suite`) runs on memory, SQLite and the memory document store
+  of `@leyyo/document/testing` always, on PostgreSQL and MySQL when their keys are set (`SQL_POSTGRES_*`, `SQL_MYSQL_*`;
   the `ly-postgres` and `ly-mysql` containers of leyyo/docker-compose).
 - Test runs are quiet: test workers write nothing to stdout (`vitest.setup.ts`).
 

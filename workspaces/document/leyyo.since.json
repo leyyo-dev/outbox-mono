@@ -1,0 +1,5 @@
+{
+  "leyyo.outbox.document.OutboxDocumentConfig": "2.0.0",
+  "leyyo.outbox.document.OutboxDocumentConfig.collection": "2.0.0",
+  "leyyo.outbox.document.OutboxDocumentConfig.service": "2.0.0"
+}

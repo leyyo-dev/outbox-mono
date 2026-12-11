@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.5 (2026-12-11)
+
+outbox: document store, service column, postgres wake-up, several rows per key
+
 ## 0.1.4 (2026-12-10)
 
 outbox: a missing SQL table stops the start (outbox-63)

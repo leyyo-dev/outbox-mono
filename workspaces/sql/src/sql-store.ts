@@ -1,4 +1,4 @@
-import { BaseError, DeveloperError, logger } from '@leyyo/core';
+import { backgroundWork, BaseError, DeveloperError, logger, systemInfo } from '@leyyo/core';
 import type {
   OutboxDraft,
   OutboxRow,
@@ -23,13 +23,45 @@ interface SqlDialect {
   create(table: string): readonly string[];
   /** A query on the catalog with a row when the table exists (`table` is a checked name). */
   exists(table: string): string;
+  /** A query on the catalog with a row when the table has the column `service` (queue-291). */
+  hasService(table: string): string;
+  /**
+   * Whether a write notifies the relays of the other pods in its transaction (`NOTIFY` on the
+   * channel of the table, delivered at the commit) and the relays listen (outbox-64); the others
+   * poll at `OutboxSettings.intervalMs`.
+   */
+  readonly canNotify: boolean;
 }
+
+/**
+ * The listening of a connection that pushes: `listen` of `SqlPostgres` (`@leyyo/sql-postgres`),
+ * found on the connection rather than imported, since the driver is the application's choice.
+ */
+interface SqlListening {
+  listen(
+    channel: string,
+    onMessage: (payload: string) => void,
+    options?: { readonly onLost?: (error: BaseError) => void },
+  ): Promise<{ stop(): Promise<void> }>;
+}
+
+/** The first wait before a lost or refused `LISTEN` is tried again; it doubles up to the most. */
+const LISTEN_RETRY_MS = 1_000;
+const LISTEN_RETRY_MAX_MS = 30_000;
+
+/**
+ * The column of the application that wrote a row (queue-291), added to a table made before it.
+ * Rows that were in the table then get an empty name.
+ */
+const ADD_SERVICE = (table: string): string =>
+  `ALTER TABLE ${table} ADD COLUMN service VARCHAR(255) NOT NULL DEFAULT ''`;
 
 /** The columns after the sequence, the same on every database but the payload's type. */
 const COLUMNS = (payload: string): string =>
   [
     'id VARCHAR(36) NOT NULL UNIQUE',
     'outbox VARCHAR(63) NOT NULL',
+    "service VARCHAR(255) NOT NULL DEFAULT ''",
     'target VARCHAR(63) NOT NULL',
     'connection VARCHAR(255) NOT NULL',
     'destination VARCHAR(255) NOT NULL',
@@ -45,10 +77,13 @@ const COLUMNS = (payload: string): string =>
     'claimed_until BIGINT',
   ].join(', ');
 
-/** The indexes of a round: due messages of an outbox in order, and the older ones of a key. */
+/**
+ * The indexes of a round: due messages of an outbox of an application in order, and the older ones
+ * of a key.
+ */
 const INDEXES = (table: string): readonly string[] => [
-  `CREATE INDEX IF NOT EXISTS ix_${table}_outbox_seq ON ${table} (outbox, seq)`,
-  `CREATE INDEX IF NOT EXISTS ix_${table}_outbox_order_key ON ${table} (outbox, order_key, seq)`,
+  `CREATE INDEX IF NOT EXISTS ix_${table}_outbox_seq ON ${table} (outbox, service, seq)`,
+  `CREATE INDEX IF NOT EXISTS ix_${table}_outbox_order_key ON ${table} (outbox, service, order_key, seq)`,
 ];
 
 /** The databases the outbox runs on, by the `tech` of their `@leyyo/sql` driver. */
@@ -61,6 +96,9 @@ const DIALECTS: Readonly<Record<string, SqlDialect>> = {
       ...INDEXES(table),
     ],
     exists: (table) => `SELECT 1 AS found WHERE to_regclass('${table}') IS NOT NULL`,
+    hasService: (table) =>
+      `SELECT 1 AS found FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = '${table}' AND column_name = 'service'`,
+    canNotify: true,
   },
   sqlite: {
     param: () => '?',
@@ -71,16 +109,22 @@ const DIALECTS: Readonly<Record<string, SqlDialect>> = {
     ],
     exists: (table) =>
       `SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = '${table}'`,
+    hasService: (table) =>
+      `SELECT 1 AS found FROM pragma_table_info('${table}') WHERE name = 'service'`,
+    canNotify: false,
   },
   mysql: {
     param: () => '?',
     now: 'CAST(ROUND(UNIX_TIMESTAMP(NOW(3)) * 1000) AS SIGNED)',
     // MySQL has no `CREATE INDEX IF NOT EXISTS`: the indexes are part of the table.
     create: (table) => [
-      `CREATE TABLE IF NOT EXISTS ${table} (seq BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, ${COLUMNS('LONGTEXT')}, INDEX ix_${table}_outbox_seq (outbox, seq), INDEX ix_${table}_outbox_order_key (outbox, order_key, seq))`,
+      `CREATE TABLE IF NOT EXISTS ${table} (seq BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, ${COLUMNS('LONGTEXT')}, INDEX ix_${table}_outbox_seq (outbox, service, seq), INDEX ix_${table}_outbox_order_key (outbox, service, order_key, seq))`,
     ],
     exists: (table) =>
       `SELECT 1 AS found FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '${table}'`,
+    hasService: (table) =>
+      `SELECT 1 AS found FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '${table}' AND COLUMN_NAME = 'service'`,
+    canNotify: false,
   },
 };
 
@@ -89,35 +133,72 @@ const TABLE = /^[a-z_][a-z0-9_]{0,47}$/;
 /** What the store needs of a connection of `@leyyo/sql`, found by its name. */
 type SqlSource = () => Promise<SqlBase>;
 
+/** The application's name in the rows: `systemInfo.serviceName` of `@leyyo/core` by default. */
+type ServiceSource = () => string;
+
+const SERVICE_OF_PROCESS: ServiceSource = () => systemInfo.serviceName ?? '';
+
 /**
  * The store of an outbox on a connection of `@leyyo/sql` (design section 6): a message is written
  * in the caller's transaction, so it is committed or rolled back with the caller's data. Several
- * outboxes may share one table; each row carries its outbox. Leases, retry times and the time a
- * message was written are the database's clock. A message of an order key is claimable only while
- * no older message of its key is in the table.
+ * outboxes may share one table; each row carries its outbox and the application that wrote it
+ * (`service`, queue-291), and a relay claims only the rows of its own application, so two
+ * applications on one database never send each other's messages. Leases, retry times and the time
+ * a message was written are the database's clock. A message of an order key is claimable only
+ * while every older message of its key and application is due and taken by the same claim
+ * (outbox-89), so one claim takes the due messages of a key in order.
  * @internal
  */
 export class OutboxSqlStore implements OutboxStore {
   private _dialect: SqlDialect | undefined;
+  private _tableName: string | undefined;
+  private readonly _tableSource: () => string;
 
+  /**
+   * @param _outbox The name of the outbox.
+   * @param _sqlName The name of the connection in `sqls`.
+   * @param table The table, or a function that gives it on first use (read from the config,
+   * which is not loaded yet when the outbox is attached).
+   * @param _source Gives the connection.
+   * @param _service The name of the application in the rows, asked at every write and claim.
+   * @throws {DeveloperError} `leyyo.outbox.sql.invalid-table` for a table name given as a string
+   * that is not lowercase snake_case; a table of a function is checked at its first use.
+   */
   constructor(
     private readonly _outbox: string,
     private readonly _sqlName: string,
-    private readonly _table: string,
+    table: string | (() => string),
     private readonly _source: SqlSource,
+    private readonly _service: ServiceSource = SERVICE_OF_PROCESS,
   ) {
-    if (!TABLE.test(_table)) {
+    if (typeof table === 'string') {
+      this._tableName = this._checked(table);
+      this._tableSource = () => table;
+    } else {
+      this._tableSource = table;
+    }
+  }
+
+  /** The table, checked once on its first use. */
+  private get _table(): string {
+    this._tableName ??= this._checked(this._tableSource());
+    return this._tableName;
+  }
+
+  private _checked(table: string): string {
+    if (!TABLE.test(table)) {
       throw new DeveloperError(
         'leyyo.outbox.sql.invalid-table',
-        `The outbox table ${_table} is not lowercase snake_case`,
+        `The outbox table ${table} is not lowercase snake_case`,
         {
-          outbox: _outbox,
-          table: _table,
+          outbox: this._outbox,
+          table,
           hint: 'The table name goes into the statements of the outbox as it is, so only lowercase letters, digits and _ are taken (at most 48).',
-          fix: `Name a plain table: .configure({ sql: '${_sqlName}', table: '${OUTBOX_SQL_TABLE}' }).`,
+          fix: `Name a plain table: .configure({ sql: '${this._sqlName}', table: '${OUTBOX_SQL_TABLE}' }) or OUTBOX_SQL_TABLE=${OUTBOX_SQL_TABLE}.`,
         },
       );
     }
+    return table;
   }
 
   /**
@@ -139,24 +220,54 @@ export class OutboxSqlStore implements OutboxStore {
    */
   async planSchema(): Promise<readonly string[]> {
     const { dialect } = await this._resolve();
-    return dialect.create(this._table);
+    // Only what is missing: a dry run on a database with the table says it is up to date.
+    if (!(await this._hasTable())) {
+      return dialect.create(this._table);
+    }
+    return (await this._hasService()) ? [] : [ADD_SERVICE(this._table)];
   }
 
-  /** Whether the table exists, asked on the database's catalog (outbox-63). */
+  /**
+   * Whether the table exists with the column `service`, asked on the database's catalog
+   * (outbox-63); a table made before the column counts as missing, so the start names the schema
+   * step that adds it.
+   */
   async hasSchema(): Promise<boolean> {
+    return (await this._hasTable()) && (await this._hasService());
+  }
+
+  /**
+   * Makes the table, or adds the column `service` to a table made before it. The column goes in
+   * first: the indexes of `create` name it. An index of an older table keeps its old columns
+   * (`CREATE INDEX IF NOT EXISTS` leaves it), which only slows a claim.
+   */
+  async applySchema(): Promise<void> {
+    const { db, dialect } = await this._resolve();
+    if ((await this._hasTable()) && !(await this._hasService())) {
+      try {
+        await db.execute(ADD_SERVICE(this._table));
+      } catch (e) {
+        // Another pod added it at the same moment: the column is there, which is all that counts.
+        if (!(await this._hasService())) {
+          throw e;
+        }
+      }
+    }
+    for (const statement of dialect.create(this._table)) {
+      await db.execute(statement);
+    }
+  }
+
+  private async _hasTable(): Promise<boolean> {
     const { db, dialect } = await this._resolve();
     const answer: SqlResult = await db.execute(dialect.exists(this._table));
     return answer.rows.length > 0;
   }
 
-  /**
-   *
-   */
-  async applySchema(): Promise<void> {
+  private async _hasService(): Promise<boolean> {
     const { db, dialect } = await this._resolve();
-    for (const statement of dialect.create(this._table)) {
-      await db.execute(statement);
-    }
+    const answer: SqlResult = await db.execute(dialect.hasService(this._table));
+    return answer.rows.length > 0;
   }
 
   /**
@@ -167,11 +278,13 @@ export class OutboxSqlStore implements OutboxStore {
     const executor = tx === undefined ? db : this._executorOf(db, tx);
     const p = (index: number): string => dialect.param(index);
     const params: unknown[] = [];
+    const service = this._service();
     const rows = drafts.map((draft) => {
       const start = params.length;
       params.push(
         draft.id,
         this._outbox,
+        service,
         draft.target,
         draft.connection,
         draft.destination,
@@ -179,12 +292,145 @@ export class OutboxSqlStore implements OutboxStore {
         draft.orderKey ?? null,
         draft.correlationId ?? null,
       );
-      return `(${[1, 2, 3, 4, 5, 6, 7, 8].map((i) => p(start + i)).join(', ')}, ${dialect.now})`;
+      return `(${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => p(start + i)).join(', ')}, ${dialect.now})`;
     });
+    const insert = `INSERT INTO ${this._table} (id, outbox, service, target, connection, destination, payload, order_key, correlation_id, created_at) VALUES ${rows.join(', ')}`;
+    if (!dialect.canNotify) {
+      await executor.execute(insert, params);
+      return;
+    }
+    // One statement: the NOTIFY is part of the caller's transaction, so the relays of the other
+    // pods hear of it at the commit and never of a rollback (outbox-64). PostgreSQL folds the same
+    // notification of one transaction into one.
+    const at = params.length;
+    params.push(this._table, this._signalOf(service));
     await executor.execute(
-      `INSERT INTO ${this._table} (id, outbox, target, connection, destination, payload, order_key, correlation_id, created_at) VALUES ${rows.join(', ')}`,
+      `WITH written AS (${insert}) SELECT pg_notify(${p(at + 1)}, ${p(at + 2)})`,
       params,
     );
+  }
+
+  /**
+   * Wakes the relay when a message of this outbox and application is committed on any pod
+   * (outbox-64): on PostgreSQL a `LISTEN` on the channel of the table, on a client of the pool held
+   * for it; on the other databases nothing, and the relay polls. A lost or refused `LISTEN` is
+   * tried again through `backgroundWork`, waiting 1 s and doubling up to 30 s, and wakes the relay
+   * once it listens again, for what was committed meanwhile. The answer stops it and gives the
+   * client back.
+   */
+  listen(wake: () => void): () => Promise<void> {
+    let isStopped = false;
+    let listener: { stop(): Promise<void> } | undefined;
+    let stopRetry: (() => void) | undefined;
+    let pending: Promise<void> | undefined;
+    let retryMs = LISTEN_RETRY_MS;
+    let isAgain = false;
+    const retry = (): void => {
+      if (isStopped) {
+        return;
+      }
+      const waitMs = retryMs;
+      retryMs = Math.min(retryMs * 2, LISTEN_RETRY_MAX_MS);
+      stopRetry = backgroundWork.retryLater('leyyo.outbox.OutboxSqlStore.listen', waitMs, () =>
+        attempt(),
+      );
+    };
+    const attempt = (): Promise<void> => {
+      stopRetry = undefined;
+      const work = this._listenOnce(wake, () => {
+        listener = undefined;
+        if (!isStopped) {
+          log.warn('the SQL outbox lost its LISTEN; the relay polls until it listens again', {
+            outbox: this._outbox,
+          });
+          isAgain = true;
+          retry();
+        }
+      })
+        .then(async (found) => {
+          if (found === undefined) {
+            return;
+          }
+          if (isStopped) {
+            await found.stop();
+            return;
+          }
+          listener = found;
+          retryMs = LISTEN_RETRY_MS;
+          if (isAgain) {
+            wake();
+          }
+        })
+        .catch((e: unknown) => {
+          if (!isStopped) {
+            log.warn('the SQL outbox could not LISTEN; the relay polls', BaseError.cast(e), {
+              outbox: this._outbox,
+            });
+            isAgain = true;
+            retry();
+          }
+        });
+      pending = work;
+      return work;
+    };
+    backgroundWork.defer(attempt());
+    return async () => {
+      isStopped = true;
+      stopRetry?.();
+      stopRetry = undefined;
+      await pending;
+      const current = listener;
+      listener = undefined;
+      await current?.stop();
+    };
+  }
+
+  /**
+   * One `LISTEN` on the connection, or `undefined` where the database or its driver has none.
+   * Wakes on a signal of this outbox and application; a signal it cannot read wakes too.
+   */
+  private async _listenOnce(
+    wake: () => void,
+    onLost: () => void,
+  ): Promise<{ stop(): Promise<void> } | undefined> {
+    const { db, dialect } = await this._resolve();
+    if (!dialect.canNotify) {
+      return undefined;
+    }
+    const listening = db as unknown as Partial<SqlListening>;
+    if (typeof listening.listen !== 'function') {
+      log.info('the SQL driver cannot LISTEN; the relay polls', {
+        outbox: this._outbox,
+        sql: this._sqlName,
+      });
+      return undefined;
+    }
+    const own = this._signalOf(this._service());
+    return listening.listen.call(
+      db,
+      this._table,
+      (payload) => {
+        if (payload === own || !this._isSignal(payload)) {
+          wake();
+        }
+      },
+      { onLost },
+    );
+  }
+
+  /** The payload of the `NOTIFY` of a write: the outbox and the application, as JSON. */
+  private _signalOf(service: string): string {
+    return JSON.stringify([this._outbox, service]);
+  }
+
+  /** Whether a payload is a signal of this store's form (of another outbox or application). */
+  private _isSignal(payload: string): boolean {
+    try {
+      const value: unknown = JSON.parse(payload);
+      return Array.isArray(value) && value.length === 2;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -196,13 +442,19 @@ export class OutboxSqlStore implements OutboxStore {
     const t = this._table;
     const now = dialect.now;
     const found = await db.execute(
-      `SELECT o.id, o.target, o.connection, o.destination, o.payload, o.order_key, o.correlation_id, o.attempts FROM ${t} o WHERE o.outbox = ${p(1)} AND o.parked_at IS NULL AND (o.retry_at IS NULL OR o.retry_at <= ${now}) AND (o.claimed_until IS NULL OR o.claimed_until <= ${now}) AND (o.order_key IS NULL OR NOT EXISTS (SELECT 1 FROM ${t} b WHERE b.outbox = o.outbox AND b.order_key = o.order_key AND b.seq < o.seq)) ORDER BY o.seq LIMIT ${String(Math.max(1, Math.floor(limit)))}`,
-      [this._outbox],
+      `SELECT o.id, o.target, o.connection, o.destination, o.payload, o.order_key, o.correlation_id, o.attempts FROM ${t} o WHERE o.outbox = ${p(1)} AND o.service = ${p(2)} AND o.parked_at IS NULL AND (o.retry_at IS NULL OR o.retry_at <= ${now}) AND (o.claimed_until IS NULL OR o.claimed_until <= ${now}) AND (o.order_key IS NULL OR NOT EXISTS (SELECT 1 FROM ${t} b WHERE b.outbox = o.outbox AND b.service = o.service AND b.order_key = o.order_key AND b.seq < o.seq AND (b.parked_at IS NOT NULL OR b.retry_at > ${now} OR b.claimed_until > ${now}))) ORDER BY o.seq LIMIT ${String(Math.max(1, Math.floor(limit)))}`,
+      [this._outbox, this._service()],
     );
     const claimed: OutboxRow[] = [];
+    // Keys with a selected message this claim did not take: their later ones wait behind it.
+    const blocked = new Set<string>();
     for (const raw of found.rows) {
       const id = String(raw['id']);
       const attempts = Number(raw['attempts'] ?? 0);
+      const orderKey = this._textOf(raw['order_key']);
+      if (orderKey !== undefined && blocked.has(orderKey)) {
+        continue;
+      }
       const taken = await db
         .execute(
           `UPDATE ${t} SET claimed_by = ${p(1)}, claimed_until = ${now} + ${p(2)} WHERE id = ${p(3)} AND attempts = ${p(4)} AND parked_at IS NULL AND (retry_at IS NULL OR retry_at <= ${now}) AND (claimed_until IS NULL OR claimed_until <= ${now})`,
@@ -218,6 +470,9 @@ export class OutboxSqlStore implements OutboxStore {
         });
       if (taken.affected !== 1) {
         // Another relay changed the row after selection, or it is no longer due.
+        if (orderKey !== undefined) {
+          blocked.add(orderKey);
+        }
         continue;
       }
       claimed.push({
@@ -226,7 +481,7 @@ export class OutboxSqlStore implements OutboxStore {
         connection: String(raw['connection']),
         destination: String(raw['destination']),
         payload: String(raw['payload']),
-        orderKey: this._textOf(raw['order_key']),
+        orderKey,
         correlationId: this._textOf(raw['correlation_id']),
         attempts,
       });
@@ -309,8 +564,8 @@ export class OutboxSqlStore implements OutboxStore {
   async stats(): Promise<OutboxStats> {
     const { db, dialect } = await this._resolve();
     const answer: SqlResult = await db.execute(
-      `SELECT COUNT(*) AS total, SUM(CASE WHEN parked_at IS NULL THEN 0 ELSE 1 END) AS parked FROM ${this._table} WHERE outbox = ${dialect.param(1)}`,
-      [this._outbox],
+      `SELECT COUNT(*) AS total, SUM(CASE WHEN parked_at IS NULL THEN 0 ELSE 1 END) AS parked FROM ${this._table} WHERE outbox = ${dialect.param(1)} AND service = ${dialect.param(2)}`,
+      [this._outbox, this._service()],
     );
     const row = answer.rows[0] ?? {};
     const total = Number(row['total'] ?? 0);

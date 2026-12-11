@@ -24,7 +24,8 @@
   "workspaces": [
     "workspaces/base",
     "workspaces/testing",
-    "workspaces/sql"
+    "workspaces/sql",
+    "workspaces/document"
   ],
   "engines": {
     "node": ">=24"
