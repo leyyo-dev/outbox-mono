@@ -1,8 +1,17 @@
 # Changelog
 
+## 0.1.6 (2026-12-11)
+
+outbox: changelogs say how to upgrade a 0.1.4 table and that the writer wakes its relay at commit
+
 ## 0.1.5 (2026-12-11)
 
 outbox: document store, service column, postgres wake-up, several rows per key
+
+Upgrading from 0.1.4: a table made by 0.1.4 has no `service` column, and a start that does not
+make the schema (`staging`, `production`) stops with `leyyo.outbox.missing-table` until
+`leyyo run core.schema` adds it (`ALTER TABLE ... ADD COLUMN service ... DEFAULT ''`). Run the
+schema step before the new version starts.
 
 ## 0.1.4 (2026-12-10)
 

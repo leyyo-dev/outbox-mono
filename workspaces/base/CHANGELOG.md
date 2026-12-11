@@ -1,8 +1,15 @@
 # Changelog
 
+## 2.0.8 (2026-12-11)
+
+outbox: changelogs say how to upgrade a 0.1.4 table and that the writer wakes its relay at commit
+
 ## 2.0.7 (2026-12-11)
 
 outbox: document store, service column, postgres wake-up, several rows per key
+
+The pod that writes now wakes its own relay at the commit, so a message leaves without waiting
+for the next poll (`intervalMs`).
 
 ## 2.0.6 (2026-12-10)
 
