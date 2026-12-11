@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.2 (2026-12-11)
+
+README promises name their tests (placeholder ids resolved)
+
 ## 2.0.1 (2026-12-11)
 
 outbox: document store, service column, postgres wake-up, several rows per key
