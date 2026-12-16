@@ -31,6 +31,17 @@ interface SqlDialect {
    * poll at `OutboxSettings.intervalMs`.
    */
   readonly canNotify: boolean;
+  /** The clause that keeps the first `count` rows of an ordered query. */
+  limit(count: number): string;
+  /** The statement that adds the column `service` to a table made before it (queue-291). */
+  addService(table: string): string;
+  /**
+   * The stored form of the application's name; Oracle keeps an empty string as `NULL`, so an empty
+   * name is a single space there.
+   */
+  serviceOf?(service: string): string;
+  /** Whether one `INSERT` takes several rows; Oracle before 23ai takes one, so they go as a batch. */
+  readonly hasMultiRowInsert: boolean;
 }
 
 /**
@@ -54,36 +65,70 @@ const LISTEN_RETRY_MAX_MS = 30_000;
  * Rows that were in the table then get an empty name.
  */
 const ADD_SERVICE = (table: string): string =>
-  `ALTER TABLE ${table} ADD COLUMN service VARCHAR(255) NOT NULL DEFAULT ''`;
+  `ALTER TABLE ${table} ADD COLUMN service VARCHAR(255) DEFAULT '' NOT NULL`;
 
-/** The columns after the sequence, the same on every database but the payload's type. */
-const COLUMNS = (payload: string): string =>
+/** The types of the columns that differ between databases. */
+interface ColumnTypes {
+  /** The type of the payload, a text of any length. */
+  readonly payload: string;
+  /** The type of the times and the sequence, a 64-bit integer. */
+  readonly bigint: string;
+  /** The default of `service`: an empty string, a space on Oracle. */
+  readonly noService: string;
+}
+
+const STANDARD_TYPES = { bigint: 'BIGINT', noService: "''" };
+
+/**
+ * The columns after the sequence, the same on every database but their types. `DEFAULT` comes
+ * before `NOT NULL`, the order Oracle needs.
+ */
+const COLUMNS = (types: ColumnTypes): string =>
   [
     'id VARCHAR(36) NOT NULL UNIQUE',
     'outbox VARCHAR(63) NOT NULL',
-    "service VARCHAR(255) NOT NULL DEFAULT ''",
+    `service VARCHAR(255) DEFAULT ${types.noService} NOT NULL`,
     'target VARCHAR(63) NOT NULL',
     'connection VARCHAR(255) NOT NULL',
     'destination VARCHAR(255) NOT NULL',
-    `payload ${payload} NOT NULL`,
+    `payload ${types.payload} NOT NULL`,
     'order_key VARCHAR(255)',
     'correlation_id VARCHAR(255)',
-    'created_at BIGINT NOT NULL',
-    'attempts INTEGER NOT NULL DEFAULT 0',
-    'retry_at BIGINT',
-    'parked_at BIGINT',
+    `created_at ${types.bigint} NOT NULL`,
+    'attempts INTEGER DEFAULT 0 NOT NULL',
+    `retry_at ${types.bigint}`,
+    `parked_at ${types.bigint}`,
     'failure VARCHAR(255)',
     'claimed_by VARCHAR(36)',
-    'claimed_until BIGINT',
+    `claimed_until ${types.bigint}`,
   ].join(', ');
+
+/** The milliseconds of an interval of Oracle (`SYS_EXTRACT_UTC(SYSTIMESTAMP)` since the epoch). */
+const ORACLE_SINCE_EPOCH = "(SYS_EXTRACT_UTC(SYSTIMESTAMP) - TIMESTAMP '1970-01-01 00:00:00')";
+
+/**
+ * Runs a statement of Oracle unless what it makes exists already (ORA-00955: the name is taken;
+ * ORA-01408: the columns have an index); Oracle before 23ai has no `IF NOT EXISTS`.
+ */
+const ORACLE_UNLESS_EXISTS = (statement: string): string =>
+  `BEGIN EXECUTE IMMEDIATE '${statement.replace(/'/g, "''")}'; EXCEPTION WHEN OTHERS THEN IF SQLCODE NOT IN (-955, -1408) THEN RAISE; END IF; END;`;
+
+/** A statement of SQL Server run only when `missing` (a condition on its catalog) holds. */
+const MSSQL_IF = (missing: string, statement: string): string => `IF ${missing} ${statement}`;
 
 /**
  * The indexes of a round: due messages of an outbox of an application in order, and the older ones
  * of a key.
  */
 const INDEXES = (table: string): readonly string[] => [
-  `CREATE INDEX IF NOT EXISTS ix_${table}_outbox_seq ON ${table} (outbox, service, seq)`,
-  `CREATE INDEX IF NOT EXISTS ix_${table}_outbox_order_key ON ${table} (outbox, service, order_key, seq)`,
+  `CREATE INDEX IF NOT EXISTS ${INDEX_DEFS(table)[0]}`,
+  `CREATE INDEX IF NOT EXISTS ${INDEX_DEFS(table)[1]}`,
+];
+
+/** The two indexes as `name ON table (columns)`. */
+const INDEX_DEFS = (table: string): readonly [string, string] => [
+  `ix_${table}_outbox_seq ON ${table} (outbox, service, seq)`,
+  `ix_${table}_outbox_order_key ON ${table} (outbox, service, order_key, seq)`,
 ];
 
 /** The databases the outbox runs on, by the `tech` of their `@leyyo/sql` driver. */
@@ -92,19 +137,22 @@ const DIALECTS: Readonly<Record<string, SqlDialect>> = {
     param: (index) => `$${String(index)}`,
     now: '(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT',
     create: (table) => [
-      `CREATE TABLE IF NOT EXISTS ${table} (seq BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, ${COLUMNS('TEXT')})`,
+      `CREATE TABLE IF NOT EXISTS ${table} (seq BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, ${COLUMNS({ ...STANDARD_TYPES, payload: 'TEXT' })})`,
       ...INDEXES(table),
     ],
     exists: (table) => `SELECT 1 AS found WHERE to_regclass('${table}') IS NOT NULL`,
     hasService: (table) =>
       `SELECT 1 AS found FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = '${table}' AND column_name = 'service'`,
     canNotify: true,
+    limit: (count) => `LIMIT ${String(count)}`,
+    addService: ADD_SERVICE,
+    hasMultiRowInsert: true,
   },
   sqlite: {
     param: () => '?',
     now: "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)",
     create: (table) => [
-      `CREATE TABLE IF NOT EXISTS ${table} (seq INTEGER PRIMARY KEY AUTOINCREMENT, ${COLUMNS('TEXT')})`,
+      `CREATE TABLE IF NOT EXISTS ${table} (seq INTEGER PRIMARY KEY AUTOINCREMENT, ${COLUMNS({ ...STANDARD_TYPES, payload: 'TEXT' })})`,
       ...INDEXES(table),
     ],
     exists: (table) =>
@@ -112,19 +160,68 @@ const DIALECTS: Readonly<Record<string, SqlDialect>> = {
     hasService: (table) =>
       `SELECT 1 AS found FROM pragma_table_info('${table}') WHERE name = 'service'`,
     canNotify: false,
+    limit: (count) => `LIMIT ${String(count)}`,
+    addService: ADD_SERVICE,
+    hasMultiRowInsert: true,
   },
   mysql: {
     param: () => '?',
     now: 'CAST(ROUND(UNIX_TIMESTAMP(NOW(3)) * 1000) AS SIGNED)',
     // MySQL has no `CREATE INDEX IF NOT EXISTS`: the indexes are part of the table.
     create: (table) => [
-      `CREATE TABLE IF NOT EXISTS ${table} (seq BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, ${COLUMNS('LONGTEXT')}, INDEX ix_${table}_outbox_seq (outbox, service, seq), INDEX ix_${table}_outbox_order_key (outbox, service, order_key, seq))`,
+      `CREATE TABLE IF NOT EXISTS ${table} (seq BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, ${COLUMNS({ ...STANDARD_TYPES, payload: 'LONGTEXT' })}, INDEX ix_${table}_outbox_seq (outbox, service, seq), INDEX ix_${table}_outbox_order_key (outbox, service, order_key, seq))`,
     ],
     exists: (table) =>
       `SELECT 1 AS found FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '${table}'`,
     hasService: (table) =>
       `SELECT 1 AS found FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '${table}' AND COLUMN_NAME = 'service'`,
     canNotify: false,
+    limit: (count) => `LIMIT ${String(count)}`,
+    addService: ADD_SERVICE,
+    hasMultiRowInsert: true,
+  },
+  mssql: {
+    // An array of parameters binds `@p0`, `@p1`, ... (`@leyyo/sql-mssql`).
+    param: (index) => `@p${String(index - 1)}`,
+    now: "DATEDIFF_BIG(MILLISECOND, '1970-01-01', SYSUTCDATETIME())",
+    create: (table) => [
+      MSSQL_IF(
+        `OBJECT_ID(N'${table}', N'U') IS NULL`,
+        `CREATE TABLE ${table} (seq BIGINT IDENTITY(1,1) PRIMARY KEY, ${COLUMNS({ ...STANDARD_TYPES, payload: 'NVARCHAR(MAX)' })})`,
+      ),
+      ...INDEX_DEFS(table).map((def) =>
+        MSSQL_IF(
+          `NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'${table}') AND name = N'${def.split(' ')[0] ?? ''}')`,
+          `CREATE INDEX ${def}`,
+        ),
+      ),
+    ],
+    exists: (table) => `SELECT 1 AS found WHERE OBJECT_ID(N'${table}', N'U') IS NOT NULL`,
+    hasService: (table) =>
+      `SELECT 1 AS found FROM sys.columns WHERE object_id = OBJECT_ID(N'${table}') AND name = 'service'`,
+    canNotify: false,
+    // SQL Server keeps the first rows with OFFSET and FETCH after the ORDER BY.
+    limit: (count) => `OFFSET 0 ROWS FETCH NEXT ${String(count)} ROWS ONLY`,
+    addService: (table) => `ALTER TABLE ${table} ADD service VARCHAR(255) DEFAULT '' NOT NULL`,
+    hasMultiRowInsert: true,
+  },
+  oracle: {
+    param: (index) => `:${String(index)}`,
+    now: `(EXTRACT(DAY FROM ${ORACLE_SINCE_EPOCH}) * 86400000 + EXTRACT(HOUR FROM ${ORACLE_SINCE_EPOCH}) * 3600000 + EXTRACT(MINUTE FROM ${ORACLE_SINCE_EPOCH}) * 60000 + FLOOR(EXTRACT(SECOND FROM ${ORACLE_SINCE_EPOCH}) * 1000))`,
+    create: (table) => [
+      ORACLE_UNLESS_EXISTS(
+        `CREATE TABLE ${table} (seq NUMBER(19) GENERATED ALWAYS AS IDENTITY PRIMARY KEY, ${COLUMNS({ payload: 'CLOB', bigint: 'NUMBER(19)', noService: "' '" })})`,
+      ),
+      ...INDEX_DEFS(table).map((def) => ORACLE_UNLESS_EXISTS(`CREATE INDEX ${def}`)),
+    ],
+    exists: (table) => `SELECT 1 AS found FROM user_tables WHERE table_name = UPPER('${table}')`,
+    hasService: (table) =>
+      `SELECT 1 AS found FROM user_tab_columns WHERE table_name = UPPER('${table}') AND column_name = 'SERVICE'`,
+    canNotify: false,
+    limit: (count) => `FETCH FIRST ${String(count)} ROWS ONLY`,
+    addService: (table) => `ALTER TABLE ${table} ADD (service VARCHAR2(255) DEFAULT ' ' NOT NULL)`,
+    serviceOf: (service) => (service === '' ? ' ' : service),
+    hasMultiRowInsert: false,
   },
 };
 
@@ -224,7 +321,7 @@ export class OutboxSqlStore implements OutboxStore {
     if (!(await this._hasTable())) {
       return dialect.create(this._table);
     }
-    return (await this._hasService()) ? [] : [ADD_SERVICE(this._table)];
+    return (await this._hasService()) ? [] : [dialect.addService(this._table)];
   }
 
   /**
@@ -245,7 +342,7 @@ export class OutboxSqlStore implements OutboxStore {
     const { db, dialect } = await this._resolve();
     if ((await this._hasTable()) && !(await this._hasService())) {
       try {
-        await db.execute(ADD_SERVICE(this._table));
+        await db.execute(dialect.addService(this._table));
       } catch (e) {
         // Another pod added it at the same moment: the column is there, which is all that counts.
         if (!(await this._hasService())) {
@@ -278,7 +375,27 @@ export class OutboxSqlStore implements OutboxStore {
     const executor = tx === undefined ? db : this._executorOf(db, tx);
     const p = (index: number): string => dialect.param(index);
     const params: unknown[] = [];
-    const service = this._service();
+    const service = this._serviceIn(dialect);
+    const columns =
+      'id, outbox, service, target, connection, destination, payload, order_key, correlation_id, created_at';
+    if (!dialect.hasMultiRowInsert) {
+      const one = `INSERT INTO ${this._table} (${columns}) VALUES (${[1, 2, 3, 4, 5, 6, 7, 8, 9].map(p).join(', ')}, ${dialect.now})`;
+      await executor.batch(
+        one,
+        drafts.map((draft) => [
+          draft.id,
+          this._outbox,
+          service,
+          draft.target,
+          draft.connection,
+          draft.destination,
+          draft.payload,
+          draft.orderKey ?? null,
+          draft.correlationId ?? null,
+        ]),
+      );
+      return;
+    }
     const rows = drafts.map((draft) => {
       const start = params.length;
       params.push(
@@ -294,7 +411,7 @@ export class OutboxSqlStore implements OutboxStore {
       );
       return `(${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => p(start + i)).join(', ')}, ${dialect.now})`;
     });
-    const insert = `INSERT INTO ${this._table} (id, outbox, service, target, connection, destination, payload, order_key, correlation_id, created_at) VALUES ${rows.join(', ')}`;
+    const insert = `INSERT INTO ${this._table} (${columns}) VALUES ${rows.join(', ')}`;
     if (!dialect.canNotify) {
       await executor.execute(insert, params);
       return;
@@ -442,13 +559,13 @@ export class OutboxSqlStore implements OutboxStore {
     const t = this._table;
     const now = dialect.now;
     const found = await db.execute(
-      `SELECT o.id, o.target, o.connection, o.destination, o.payload, o.order_key, o.correlation_id, o.attempts FROM ${t} o WHERE o.outbox = ${p(1)} AND o.service = ${p(2)} AND o.parked_at IS NULL AND (o.retry_at IS NULL OR o.retry_at <= ${now}) AND (o.claimed_until IS NULL OR o.claimed_until <= ${now}) AND (o.order_key IS NULL OR NOT EXISTS (SELECT 1 FROM ${t} b WHERE b.outbox = o.outbox AND b.service = o.service AND b.order_key = o.order_key AND b.seq < o.seq AND (b.parked_at IS NOT NULL OR b.retry_at > ${now} OR b.claimed_until > ${now}))) ORDER BY o.seq LIMIT ${String(Math.max(1, Math.floor(limit)))}`,
-      [this._outbox, this._service()],
+      `SELECT o.id, o.target, o.connection, o.destination, o.payload, o.order_key, o.correlation_id, o.attempts FROM ${t} o WHERE o.outbox = ${p(1)} AND o.service = ${p(2)} AND o.parked_at IS NULL AND (o.retry_at IS NULL OR o.retry_at <= ${now}) AND (o.claimed_until IS NULL OR o.claimed_until <= ${now}) AND (o.order_key IS NULL OR NOT EXISTS (SELECT 1 FROM ${t} b WHERE b.outbox = o.outbox AND b.service = o.service AND b.order_key = o.order_key AND b.seq < o.seq AND (b.parked_at IS NOT NULL OR b.retry_at > ${now} OR b.claimed_until > ${now}))) ORDER BY o.seq ${dialect.limit(Math.max(1, Math.floor(limit)))}`,
+      [this._outbox, this._serviceIn(dialect)],
     );
     const claimed: OutboxRow[] = [];
     // Keys with a selected message this claim did not take: their later ones wait behind it.
     const blocked = new Set<string>();
-    for (const raw of found.rows) {
+    for (const raw of found.rows.map((r) => this._rowOf(r))) {
       const id = String(raw['id']);
       const attempts = Number(raw['attempts'] ?? 0);
       const orderKey = this._textOf(raw['order_key']);
@@ -480,7 +597,7 @@ export class OutboxSqlStore implements OutboxStore {
         target: String(raw['target']),
         connection: String(raw['connection']),
         destination: String(raw['destination']),
-        payload: String(raw['payload']),
+        payload: await this._textIn(raw['payload']),
         orderKey,
         correlationId: this._textOf(raw['correlation_id']),
         attempts,
@@ -565,12 +682,39 @@ export class OutboxSqlStore implements OutboxStore {
     const { db, dialect } = await this._resolve();
     const answer: SqlResult = await db.execute(
       `SELECT COUNT(*) AS total, SUM(CASE WHEN parked_at IS NULL THEN 0 ELSE 1 END) AS parked FROM ${this._table} WHERE outbox = ${dialect.param(1)} AND service = ${dialect.param(2)}`,
-      [this._outbox, this._service()],
+      [this._outbox, this._serviceIn(dialect)],
     );
-    const row = answer.rows[0] ?? {};
+    const row = this._rowOf(answer.rows[0] ?? {});
     const total = Number(row['total'] ?? 0);
     const parked = Number(row['parked'] ?? 0);
     return { backlog: total - parked, parked };
+  }
+
+  /**
+   * A row with its column names in lower case: Oracle answers unquoted names in capitals (`ID`).
+   */
+  private _rowOf(row: Record<string, unknown>): Record<string, unknown> {
+    return Object.fromEntries(
+      Object.entries(row).map(([key, value]) => [key.toLowerCase(), value]),
+    );
+  }
+
+  /** The application's name as the dialect stores it. */
+  private _serviceIn(dialect: SqlDialect): string {
+    const service = this._service();
+    return dialect.serviceOf?.(service) ?? service;
+  }
+
+  /**
+   * A text column's value: a string, or a large object of the driver (a `CLOB` of oracledb, which
+   * reads it with `getData()`).
+   */
+  private async _textIn(value: unknown): Promise<string> {
+    if (typeof value === 'object' && value !== null && 'getData' in value) {
+      const reader = value as { getData(): Promise<unknown> };
+      return String(await reader.getData());
+    }
+    return String(value);
   }
 
   /** The connection and its dialect, checked once. */

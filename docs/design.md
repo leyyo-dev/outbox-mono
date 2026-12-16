@@ -142,8 +142,8 @@ previous round to settle, and a subsequent stop cancels that queued restart.
 `OutboxStore` is the contract (claim, delete, release, fail, stats, the schema step);
 `outboxStoreSuite` of `@leyyo/outbox-testing/suite` checks it, on every store. Drivers:
 
-- `@leyyo/outbox-sql` on a connection of leyyo/sql-mono: PostgreSQL, MySQL, SQLite (the dialects of
-  queue-mono's outbox), the table made by the schema step `outbox` (`leyyo run core.schema`) or at
+- `@leyyo/outbox-sql` on a connection of leyyo/sql-mono: PostgreSQL, MySQL, SQLite, SQL Server and
+  Oracle (queue-289, 2026-12-17; Spanner not, its bit-reversed identity keeps no order), the table made by the schema step `outbox` (`leyyo run core.schema`) or at
   start where `OUTBOX_SCHEMA_ON_START` / `SCHEMA_ON_START` says so.
 - `@leyyo/outbox-document` on leyyo/document-mono (outbox-5): a document per message in the
   write's `DocumentTransaction`; a driver without transactions is refused at attach (or at the

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.7 (2026-12-17)
+
+SQL outbox on SQL Server and Oracle (queue-289)
+
 ## 0.1.6 (2026-12-11)
 
 outbox: changelogs say how to upgrade a 0.1.4 table and that the writer wakes its relay at commit

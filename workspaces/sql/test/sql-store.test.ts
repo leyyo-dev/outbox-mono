@@ -383,7 +383,7 @@ describe('outbox on SQL', () => {
     const store = new OutboxSqlStore('orders', 'main', OUTBOX_SQL_TABLE, () => Promise.resolve(db));
     assert.equal(await store.hasSchema(), false);
     testMatch.same(await store.planSchema(), [
-      `ALTER TABLE ${OUTBOX_SQL_TABLE} ADD COLUMN service VARCHAR(255) NOT NULL DEFAULT ''`,
+      `ALTER TABLE ${OUTBOX_SQL_TABLE} ADD COLUMN service VARCHAR(255) DEFAULT '' NOT NULL`,
     ]);
     await store.applySchema();
     await store.applySchema();

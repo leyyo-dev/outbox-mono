@@ -36,7 +36,8 @@ Stability: experimental — 0.x, no stability promise yet.
 
 # @leyyo/outbox-sql
 
-The store of `@leyyo/outbox` on a connection of `@leyyo/sql`: PostgreSQL, MySQL and SQLite. The
+The store of `@leyyo/outbox` on a connection of `@leyyo/sql`: PostgreSQL, MySQL, SQLite, SQL Server and
+Oracle. The
 messages are rows of one table, written in the caller's transaction, so they are committed or rolled
 back with the business data.
 
@@ -113,7 +114,14 @@ were in it then carry an empty name, which only an outbox set up with `service: 
 | PostgreSQL | a conditional `UPDATE` per message                              |
 | MySQL      | a conditional `UPDATE` per message                              |
 | SQLite     | a conditional `UPDATE` per message (one writer per file anyway) |
+| SQL Server | a conditional `UPDATE` per message                              |
+| Oracle     | a conditional `UPDATE` per message                              |
+
+On Oracle the payload is a `CLOB`, the messages of one write go as a batch of single-row inserts,
+and an application without a name is stored as one space, since Oracle keeps an empty string as
+`NULL`. Spanner is not supported yet: its identity columns are bit-reversed, so `seq` would not keep
+the order of the messages.
 
 Developer errors: `leyyo.outbox.sql.invalid-table`, `leyyo.outbox.sql.invalid-transaction`,
-`leyyo.outbox.sql.unsupported` (a dialect other than the three), `leyyo.outbox.sql.configured`,
+`leyyo.outbox.sql.unsupported` (a dialect other than the five), `leyyo.outbox.sql.configured`,
 `leyyo.outbox.sql.not-configured`.
