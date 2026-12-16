@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.10 (2026-12-17)
+
+Edge ticks: the round leyyo.outbox.relays of scheduledRounds empties the outboxes (queue-290)
+
 ## 2.0.9 (2026-12-11)
 
 memory refusal: the fix leads with the one-line reason for a single-pod application, the shared store second (common-1872)

@@ -8,6 +8,7 @@ import {
   DeveloperError,
   Injectable,
   OnServe,
+  scheduledRounds,
   ServiceUnavailableError,
   testResets,
 } from '@leyyo/core';
@@ -271,6 +272,37 @@ describe('outbox', () => {
     assert.equal((await outbox.stats()).backlog, 1);
     assert.equal(await outbox.runOnce(), 1);
     assert.deepEqual(seen, ['first', 'second']);
+  });
+
+  test('[outbox-t96] the round leyyo.outbox.relays of scheduledRounds empties every outbox at a tick', async () => {
+    const seen: string[] = [];
+    outboxTargets.define('ticked', {
+      send: (m: OutboxMessage) => {
+        seen.push(m.destination);
+        return Promise.resolve();
+      },
+    });
+    await outboxes.get().in().send('ticked', 'a', 1);
+    await outboxes.attachMemory('second').in().send('ticked', 'b', 2);
+    // The bootstrap loads the config before the first tick; the tick opens the stores.
+    config.load({ sources: [testTool.source()] });
+    const host = new OutboxHost();
+    host.schedule();
+    host.schedule();
+    try {
+      assert.equal(scheduledRounds.names.filter((n) => n === 'leyyo.outbox.relays').length, 1);
+      // After the deadline nothing is sent.
+      await scheduledRounds.run({ deadline: new Date(Date.now() - 1) });
+      assert.deepEqual(seen, []);
+      const report = await scheduledRounds.run({ deadline: new Date(Date.now() + 60_000) });
+      assert.equal(report.isOk, true);
+      assert.deepEqual(seen.sort(), ['a', 'b']);
+      assert.equal(await outboxes.tick(), 0);
+      host.unschedule();
+      assert.ok(!scheduledRounds.names.includes('leyyo.outbox.relays'));
+    } finally {
+      host.unschedule();
+    }
   });
 
   test('[outbox-t14] a message is sent in a context of the correlation id that wrote it', async () => {

@@ -92,6 +92,15 @@ export interface Outboxes {
   /** Stops the relays, each within `timeoutMs`. `OutboxHost` calls it at drain. */
   stop(timeoutMs?: number): Promise<void>;
   /**
+   * Empties every outbox once, for a tick of a platform cron (an edge `scheduled` handler, a
+   * CronJob), without a loop of its own: opens the stores not opened yet, then runs `tick(deadline)`
+   * of each outbox in the order they were attached, each after the one before, and answers how many
+   * messages were sent. An outbox whose relay loop runs sends nothing here; none is ticked once
+   * `deadline` passed. A failed outbox is logged and the others still run; it never rejects. The
+   * round `leyyo.outbox.relays` of `scheduledRounds` (added by `OutboxHost` at bootstrap) calls it.
+   */
+  tick(deadline?: Date): Promise<number>;
+  /**
    * Attaches a hook (`OutboxHook`: a relay started or stopped, a message parked) or a transport,
    * which sends them on `outbox.started`, `outbox.stopped` and `outbox.parked`. Only the
    * application attaches (`docs/hooks.md` of leyyo/common-mono).
@@ -224,6 +233,27 @@ class OutboxesImpl implements Outboxes {
     this._generation++;
     this._isStarted = false;
     await Promise.all([...this._outboxes.values()].map((o) => o.relay.stop(timeoutMs)));
+  }
+
+  async tick(deadline?: Date): Promise<number> {
+    try {
+      await this.open();
+    } catch (e) {
+      log.error('the outbox stores could not open for a tick', BaseError.cast(e));
+      return 0;
+    }
+    let sent = 0;
+    for (const outbox of [...this._outboxes.values()]) {
+      if (deadline !== undefined && Date.now() >= deadline.getTime()) {
+        break;
+      }
+      try {
+        sent += await outbox.tick(deadline);
+      } catch (e) {
+        log.error('an outbox failed its tick', BaseError.cast(e), { outbox: outbox.name });
+      }
+    }
+    return sent;
   }
 
   hook(hook: OutboxHook | HookTransport, options?: HookAddOptions): void {

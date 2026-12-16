@@ -121,7 +121,11 @@ OutboxSql.create('billing').configure({ sql: 'billing', batchSize: 50, maxAttemp
   that is not valid), since the target refuses the message as it is.
 - A message is sent in the correlation id of the call that wrote it.
 - `outbox.runOnce()` sends one batch by hand; `outbox.tick(deadline)` sends batches for a platform
-  cron.
+  cron. On a platform without a long-running process (an edge `scheduled` handler, a CronJob),
+  `OutboxHost` adds the round `leyyo.outbox.relays` to `scheduledRounds` of `@leyyo/core` at
+  bootstrap: every tick runs `outboxes.tick(deadline)`, which empties each outbox in turn and
+  starts no send after the deadline; where the relay loops run, the tick sends nothing
+  (outbox-t96).
 
 ## The memory outbox
 
