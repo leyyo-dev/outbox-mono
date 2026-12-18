@@ -92,7 +92,7 @@ function fakePostgres(): {
     db,
     statements,
     listeners,
-    claims: () => statements.filter((s) => s.sql.startsWith('SELECT o.id')).length,
+    claims: () => statements.filter((s) => s.sql.includes('ORDER BY o.seq')).length,
     refusals,
   };
 }

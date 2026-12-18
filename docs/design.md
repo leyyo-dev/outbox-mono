@@ -94,7 +94,7 @@ database's clock, and the relay's bookkeeping (`attempts`, `retry_at`, `parked_a
 One engine, from the relays of queue and entity:
 
 - Every pod may run a relay; a relay claims a message before it sends it (`claimed_by`,
-  `claimed_until`, held for `leaseMs`), with a conditional update. A relay stops starting sends
+  `claimed_until`, held for `leaseMs`), with a conditional update or a `SKIP LOCKED` lock. A relay stops starting sends
   when its local lease budget expires, measured from before the claim. A send that began inside
   the lease can still be in flight when a new relay takes the message. No leader is elected.
 - The order: messages go oldest first. A message with an `order_key` never goes while an older
@@ -107,6 +107,17 @@ One engine, from the relays of queue and entity:
   key unsent (no attempt counted), so they keep waiting behind it. The SQL store selects the rows
   whose older rows of the key are all due and drops a key at the first row its update misses; the
   document store counts the older messages of a key and compares with those it took.
+- On PostgreSQL and MySQL 8 the SQL store claims with `FOR UPDATE SKIP LOCKED` (outbox-3,
+  2026-12-18): one `UPDATE ... RETURNING` over the locked select on PostgreSQL, the locked select
+  and one update in a `READ COMMITTED` transaction on MySQL (no gap locks against the writers).
+  Relays pass each other's rows, and a claim of 100 is one or three round trips instead of 101; a
+  measurement on 10 000 messages and 4 relays cut a claim from 36 to 3 ms (PostgreSQL) and from 88
+  to 5 ms (MySQL), and the claims from 224 to 108. A keyed row is taken only when every older row
+  of its key still in the table was locked by the same claim, since a row another relay holds is
+  skipped, not seen. SQLite, SQL Server, Oracle and Spanner keep the conditional update per
+  message; Spanner has no lock to skip. On MySQL the check of a key's older rows reads the index of
+  the order: on the primary key it walked every deleted row not purged yet (a claim with 50 keys
+  went from about 30 to 7 ms with one relay, 2026-12-18).
 - An unavailable target (`ServiceUnavailableError`, 503) stops the round and gives the claim back;
   nothing is counted. Any other failure counts an attempt and waits (`retryMs`, doubled up to
   5 minutes through `retryTool`); after `maxAttempts` the message is parked and logged as an error.
@@ -121,7 +132,8 @@ One engine, from the relays of queue and entity:
 - SQL claims recheck the selected attempt count and retry time in the update. A stale selection
   cannot claim a newly rescheduled row.
 - A failed SQL batch claim tries to release just the rows acquired by that batch, including
-  the row whose update failed to confirm. If cleanup fails, the rows become eligible at expiry.
+  the row whose update failed to confirm (with `SKIP LOCKED`: every row of the claim's owner, new
+  for each round). If cleanup fails, the rows become eligible at expiry.
 - Each relay round sets a fresh claim owner. A late send can complete after the lease expires,
   but its delete, release and failure updates cannot affect a replacement claim. A round attempts
   to delete a sent message during stop. Stop signals the active round immediately, so it
@@ -142,8 +154,12 @@ previous round to settle, and a subsequent stop cancels that queued restart.
 `OutboxStore` is the contract (claim, delete, release, fail, stats, the schema step);
 `outboxStoreSuite` of `@leyyo/outbox-testing/suite` checks it, on every store. Drivers:
 
-- `@leyyo/outbox-sql` on a connection of leyyo/sql-mono: PostgreSQL, MySQL, SQLite, SQL Server and
-  Oracle (queue-289, 2026-12-17; Spanner not, its bit-reversed identity keeps no order), the table made by the schema step `outbox` (`leyyo run core.schema`) or at
+- `@leyyo/outbox-sql` on a connection of leyyo/sql-mono: PostgreSQL, MySQL, SQLite, SQL Server,
+  Oracle (2026-12-17) and Spanner (queue-289, 2026-12-18): Spanner's identity columns are
+  bit-reversed, so there a row is ordered by its commit timestamp (`committed_at`,
+  `PENDING_COMMIT_TIMESTAMP()`) and then by `seq`, its place in the writes of its pod, which only
+  orders the rows of one transaction; rows of two transactions with one timestamp were concurrent,
+  so either order is right. The table made by the schema step `outbox` (`leyyo run core.schema`) or at
   start where `OUTBOX_SCHEMA_ON_START` / `SCHEMA_ON_START` says so.
 - `@leyyo/outbox-document` on leyyo/document-mono (outbox-5): a document per message in the
   write's `DocumentTransaction`; a driver without transactions is refused at attach (or at the

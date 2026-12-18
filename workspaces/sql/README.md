@@ -36,8 +36,8 @@ Stability: experimental — 0.x, no stability promise yet.
 
 # @leyyo/outbox-sql
 
-The store of `@leyyo/outbox` on a connection of `@leyyo/sql`: PostgreSQL, MySQL, SQLite, SQL Server and
-Oracle. The
+The store of `@leyyo/outbox` on a connection of `@leyyo/sql`: PostgreSQL, MySQL, SQLite, SQL Server,
+Oracle and Spanner. The
 messages are rows of one table, written in the caller's transaction, so they are committed or rolled
 back with the business data.
 
@@ -109,19 +109,48 @@ A table made before the column has it added by the schema step (`ALTER TABLE ...
 service ... DEFAULT ''`); until then the start stops with `leyyo.outbox.missing-table`. Rows that
 were in it then carry an empty name, which only an outbox set up with `service: ''` claims.
 
-| Database   | Claims                                                          |
-| ---------- | --------------------------------------------------------------- |
-| PostgreSQL | a conditional `UPDATE` per message                              |
-| MySQL      | a conditional `UPDATE` per message                              |
-| SQLite     | a conditional `UPDATE` per message (one writer per file anyway) |
-| SQL Server | a conditional `UPDATE` per message                              |
-| Oracle     | a conditional `UPDATE` per message                              |
+| Database   | Claims                                                                                          |
+| ---------- | ----------------------------------------------------------------------------------------------- |
+| PostgreSQL | one `UPDATE ... RETURNING` over a `FOR UPDATE SKIP LOCKED` select                               |
+| MySQL      | a `FOR UPDATE SKIP LOCKED` select and one `UPDATE`, in a `READ COMMITTED` transaction (MySQL 8) |
+| SQLite     | a conditional `UPDATE` per message (one writer per file anyway)                                 |
+| SQL Server | a conditional `UPDATE` per message                                                              |
+| Oracle     | a conditional `UPDATE` per message                                                              |
+| Spanner    | a conditional `UPDATE` per message                                                              |
+
+With `SKIP LOCKED` (outbox-3) relays that claim at once pass each other's rows instead of racing
+for the same ones, and a claim of 100 messages is one round trip (PostgreSQL) or three (MySQL)
+instead of 101. A message of an order key is taken only when every older message of its key that
+is still in the table was locked by the same claim: an older one that another relay holds keeps
+the later ones waiting, as before. MySQL needs 8.0.1 or later (MariaDB 10.6 or later). Measured
+on ly-postgres (PostgreSQL 16) and ly-mysql (MySQL 8), claims of 100 with sends left out:
+
+| Pending, relays | PostgreSQL before | PostgreSQL after | MySQL before | MySQL after |
+| --------------- | ----------------- | ---------------- | ------------ | ----------- |
+| 1 000, 1        | 27 ms a claim     | 2.5 ms           | 66 ms        | 3.1 ms      |
+| 10 000, 1       | 40 ms             | 2.5 ms           | 76 ms        | 3.3 ms      |
+| 10 000, 4       | 36 ms, 224 claims | 3.0 ms, 108      | 88 ms, 310   | 5.2 ms, 108 |
+
+With order keys (50 keys) a MySQL claim takes 5 to 8 ms with one relay and 8 to 20 ms with four
+(79 to 104 ms before). Its check of the older messages of a key reads the index of the order
+(`ix_<table>_outbox_seq`): on the primary key it walked every deleted row not purged yet and took
+20 ms of a claim. What is left with four relays is the select's own check of each key, which walks
+the deleted rows of the key until MySQL purges them. Draining 10 000
+messages with 4 relays, deletes included, took 1.2 s instead of 3.8 s on PostgreSQL and 3.3 s
+instead of 9.4 s on MySQL; the per-message delete is now most of a round.
 
 On Oracle the payload is a `CLOB`, the messages of one write go as a batch of single-row inserts,
 and an application without a name is stored as one space, since Oracle keeps an empty string as
-`NULL`. Spanner is not supported yet: its identity columns are bit-reversed, so `seq` would not keep
-the order of the messages.
+`NULL`.
+
+On Spanner (`@leyyo/newsql-spanner`, the GoogleSQL dialect; queue-289) the order is the commit
+timestamp: its identity columns are bit-reversed and keep no order, so a row has no identity but a
+`committed_at` written as `PENDING_COMMIT_TIMESTAMP()` and a `seq`, the place of the row in the
+writes of its pod, which orders the rows of one transaction. The key is `id`. The table and its
+indexes are made through `updateSchema` (the driver runs every `CREATE` so), and parameters are
+named (`@p1`). Spanner allows no read of the table in the transaction after the write of a commit
+timestamp, so a transaction that writes a message does not read the outbox table afterwards.
 
 Developer errors: `leyyo.outbox.sql.invalid-table`, `leyyo.outbox.sql.invalid-transaction`,
-`leyyo.outbox.sql.unsupported` (a dialect other than the five), `leyyo.outbox.sql.configured`,
+`leyyo.outbox.sql.unsupported` (a dialect other than the six), `leyyo.outbox.sql.configured`,
 `leyyo.outbox.sql.not-configured`.

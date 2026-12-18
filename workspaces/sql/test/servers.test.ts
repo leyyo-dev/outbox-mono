@@ -1,8 +1,14 @@
-import { afterEach, beforeEach, describe, test } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, test, vi } from 'vitest';
 import { strict as assert } from 'node:assert';
 import { testMatch, testTool } from '@leyyo/core/testing';
-import { config, connections, testResets } from '@leyyo/core';
-import { outboxes, outboxTargets, type OutboxMessage, type OutboxStats } from '@leyyo/outbox';
+import { config, connections, systemInfo, testResets } from '@leyyo/core';
+import {
+  outboxes,
+  outboxTargets,
+  type OutboxDraft,
+  type OutboxMessage,
+  type OutboxStats,
+} from '@leyyo/outbox';
 import { OutboxSql } from '@leyyo/outbox-sql';
 import { outboxStoreSuite, type OutboxSuiteSubject } from '@leyyo/outbox-testing/suite';
 import { sqls, type SqlBase } from '@leyyo/sql';
@@ -10,16 +16,27 @@ import { SqlMssql, SqlMssqlConfig } from '@leyyo/sql-mssql';
 import { SqlMysql, SqlMysqlConfig } from '@leyyo/sql-mysql';
 import { SqlOracle, SqlOracleConfig } from '@leyyo/sql-oracle';
 import { SqlPostgres, SqlPostgresConfig } from '@leyyo/sql-postgres';
+import { NewsqlSpanner } from '@leyyo/newsql-spanner';
+import { spanner } from '@leyyo/newsql-spanner/sdk';
 import { OutboxSqlStore } from '../src/sql-store.ts';
 
-// Runs against real servers when SQL_POSTGRES_HOST, SQL_MYSQL_HOST, SQL_MSSQL_HOST or
-// SQL_ORACLE_HOST is set, with the other keys of their configs (ly-postgres, ly-mysql,
-// ly-mssql, ly-oracle); skipped otherwise. Each run has a table of its own and
-// drops it at the end, so a shared server is fine.
+// Runs against real servers when SQL_POSTGRES_HOST, SQL_MYSQL_HOST, SQL_MSSQL_HOST,
+// SQL_ORACLE_HOST or SPANNER_EMULATOR_HOST is set, with the other keys of their configs
+// (ly-postgres, ly-mysql, ly-mssql, ly-oracle, ly-spanner-emulator); skipped otherwise. Each run
+// has a table of its own and drops it at the end (on Spanner a database of its own in the instance
+// `outbox`), so a shared server is fine.
 const POSTGRES = testTool.envOf('SQL_POSTGRES')['host'] !== undefined;
 const MYSQL = testTool.envOf('SQL_MYSQL')['host'] !== undefined;
 const MSSQL = testTool.envOf('SQL_MSSQL')['host'] !== undefined;
 const ORACLE = testTool.envOf('SQL_ORACLE')['host'] !== undefined;
+const SPANNER = testTool.envOf('SPANNER_EMULATOR')['host'] !== undefined;
+const SPANNER_PROJECT = 'leyyo';
+const SPANNER_INSTANCE = 'outbox';
+const SPANNER_DATABASE = `outbox-${String(process.pid)}`;
+if (SPANNER) {
+  vi.stubEnv('METADATA_SERVER_DETECTION', 'none');
+  vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
+}
 const TABLE = `outbox_t${String(process.pid)}`;
 // The keys as the process got them, before a config load clears the passwords.
 const KEYS = {
@@ -40,14 +57,66 @@ function prefixed(prefix: string, keys: Readonly<Record<string, string>>): Recor
 }
 
 beforeEach(() => {
-  if (POSTGRES || MYSQL || MSSQL || ORACLE) {
+  if (POSTGRES || MYSQL || MSSQL || ORACLE || SPANNER) {
     config.load({ sources: [testTool.source({ ...KEYS })] });
   }
 });
 
+beforeAll(async () => {
+  if (SPANNER) {
+    await onSpanner(async (instance, client) => {
+      const [hasInstance] = await instance.exists();
+      if (!hasInstance) {
+        const [, operation] = await client.createInstance(SPANNER_INSTANCE, {
+          config: 'emulator-config',
+          nodes: 1,
+          displayName: SPANNER_INSTANCE,
+        });
+        await operation.promise();
+      }
+      const [, operation] = await instance.createDatabase(SPANNER_DATABASE);
+      await operation.promise();
+    });
+  }
+});
+
+afterAll(async () => {
+  if (SPANNER) {
+    await onSpanner(async (instance) => {
+      await instance.database(SPANNER_DATABASE).delete();
+    });
+  }
+});
+
+/** Runs `work` on the instance of the Spanner tests, with a client of its own. */
+async function onSpanner(
+  work: (instance: spanner.Instance, client: spanner.Spanner) => Promise<void>,
+): Promise<void> {
+  const client = new spanner.Spanner({ projectId: SPANNER_PROJECT });
+  try {
+    await work(client.instance(SPANNER_INSTANCE), client);
+  } finally {
+    await client.close();
+  }
+}
+
+/** The connection to the database of this run on the Spanner emulator. */
+function spannerOf(): SqlBase {
+  return NewsqlSpanner.create('main')
+    .configure({
+      projectId: SPANNER_PROJECT,
+      instance: SPANNER_INSTANCE,
+      database: SPANNER_DATABASE,
+    })
+    .attach();
+}
+
 afterEach(async () => {
   for (const db of sqls.list()) {
-    await db.execute(`DROP TABLE IF EXISTS ${TABLE}`).catch(() => undefined);
+    // Spanner drops no table that has indexes; its rows go, and the database at the end.
+    const drop =
+      db.tech === 'spanner' ? `DELETE FROM ${TABLE} WHERE TRUE` : `DROP TABLE IF EXISTS ${TABLE}`;
+    await db.execute(drop).catch(() => undefined);
     await db.close();
   }
   connections.$testReset();
@@ -132,6 +201,32 @@ describe('outbox on real servers', () => {
     testMatch.same(await runOn(db), EXPECTED);
   });
 
+  test.skipIf(!SPANNER)(
+    '[outbox-t101] the outbox runs on Spanner, its table made through updateSchema',
+    async () => {
+      testMatch.same(await runOn(spannerOf()), EXPECTED);
+    },
+  );
+
+  test.skipIf(!SPANNER)(
+    '[outbox-t102] on Spanner messages go in the order of their commits, not of their seq',
+    async () => {
+      const db = spannerOf();
+      const store = (await subjectOn(db)).store;
+      // A row of another pod whose counter is far ahead, committed first.
+      await db.execute(
+        `INSERT INTO ${TABLE} (id, outbox, service, target, connection, destination, payload, order_key, created_at, committed_at, seq) VALUES ('first', 'main', @service, 'fake', 'main', 'first', '{}', 'k', 0, PENDING_COMMIT_TIMESTAMP(), 999999999)`,
+        { service: systemInfo.serviceName ?? '' },
+      );
+      await store.write(undefined, [draft('second', 'k'), draft('third', 'k')]);
+      const claimed = await store.claim('relay', 10, 60_000);
+      testMatch.same(
+        claimed.map((row) => row.id),
+        ['first', 'second', 'third'],
+      );
+    },
+  );
+
   test.skipIf(!ORACLE)(
     '[outbox-t95] the outbox runs on Oracle, an empty service name and a CLOB payload included',
     async () => {
@@ -186,8 +281,112 @@ if (MSSQL) {
   outboxStoreSuite('sql (mssql)', () => subjectOn(mssqlOf()));
 }
 
+if (SPANNER) {
+  outboxStoreSuite('sql (spanner)', () => subjectOn(spannerOf()));
+}
+
 if (ORACLE) {
   outboxStoreSuite('sql (oracle)', () =>
     subjectOn(SqlOracle.create('main').configure(config.get(SqlOracleConfig)).attach()),
   );
 }
+
+/** A message to write, of the order key `orderKey` when given. */
+function draft(id: string, orderKey?: string): OutboxDraft {
+  return {
+    id,
+    target: 'fake',
+    connection: 'main',
+    destination: id,
+    payload: '{}',
+    orderKey,
+    correlationId: undefined,
+  };
+}
+
+/**
+ * Lets a claim commit and then fail as if the driver lost its answer: the claim gives its rows back
+ * (by its owner), so the next claim takes them at once. `method` is what the claim runs on: one
+ * statement (`execute`, PostgreSQL) or a transaction (MySQL).
+ */
+async function lostClaim(db: SqlBase, method: 'execute' | 'transaction'): Promise<string[]> {
+  const store = (await subjectOn(db)).store;
+  await store.write(undefined, [draft('a'), draft('b')]);
+  const failure = new TypeError('the answer of the claim was lost');
+  const real = db[method].bind(db) as (...args: unknown[]) => Promise<unknown>;
+  const spy = vi.spyOn(db, method).mockImplementationOnce(async (...args: unknown[]) => {
+    await real(...args);
+    throw failure;
+  });
+  try {
+    await assert.rejects(store.claim('lost', 10, 60_000), (e: unknown) => e === failure);
+  } finally {
+    spy.mockRestore();
+  }
+  return (await store.claim('next', 10, 60_000)).map((row) => row.id);
+}
+
+/**
+ * Holds the oldest message of a key in a transaction of its own while another relay claims: the
+ * claim passes it (`SKIP LOCKED`, outbox-3) and holds back the later one of its key.
+ */
+async function claimPastALock(db: SqlBase): Promise<{ during: string[]; after: string[] }> {
+  const store = (await subjectOn(db)).store;
+  await store.write(undefined, [draft('k-1', 'k'), draft('k-2', 'k'), draft('free')]);
+  let release = (): void => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let locked = (): void => undefined;
+  const isLocked = new Promise<void>((resolve) => {
+    locked = resolve;
+  });
+  const holder = db.transaction(async (tx) => {
+    await tx.execute(`SELECT seq FROM ${TABLE} WHERE id = 'k-1' FOR UPDATE`);
+    locked();
+    await gate;
+  });
+  await isLocked;
+  const during = (await store.claim('relay-b', 10, 60_000)).map((row) => row.id);
+  release();
+  await holder;
+  const after = (await store.claim('relay-c', 10, 60_000)).map((row) => row.id);
+  return { during, after };
+}
+
+/** What `claimPastALock` answers on PostgreSQL and MySQL. */
+const PAST_A_LOCK = { during: ['free'], after: ['k-1', 'k-2'] };
+
+describe('claims with SKIP LOCKED', () => {
+  test.skipIf(!POSTGRES)(
+    '[outbox-t97] a PostgreSQL claim passes a locked message and holds the later ones of its key',
+    async () => {
+      const db = SqlPostgres.create('main').configure(config.get(SqlPostgresConfig)).attach();
+      testMatch.same(await claimPastALock(db), PAST_A_LOCK);
+    },
+  );
+
+  test.skipIf(!MYSQL)(
+    '[outbox-t98] a MySQL claim passes a locked message and holds the later ones of its key',
+    async () => {
+      const db = SqlMysql.create('main').configure(config.get(SqlMysqlConfig)).attach();
+      testMatch.same(await claimPastALock(db), PAST_A_LOCK);
+    },
+  );
+
+  test.skipIf(!POSTGRES)(
+    '[outbox-t99] a PostgreSQL claim whose answer is lost gives its rows back',
+    async () => {
+      const db = SqlPostgres.create('main').configure(config.get(SqlPostgresConfig)).attach();
+      testMatch.same(await lostClaim(db, 'execute'), ['a', 'b']);
+    },
+  );
+
+  test.skipIf(!MYSQL)(
+    '[outbox-t100] a MySQL claim whose commit answer is lost gives its rows back',
+    async () => {
+      const db = SqlMysql.create('main').configure(config.get(SqlMysqlConfig)).attach();
+      testMatch.same(await lostClaim(db, 'transaction'), ['a', 'b']);
+    },
+  );
+});

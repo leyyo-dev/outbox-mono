@@ -6,7 +6,7 @@ import type {
   OutboxStore,
   OutboxTransaction,
 } from '@leyyo/outbox';
-import type { SqlBase, SqlExecutor, SqlResult } from '@leyyo/sql';
+import type { SqlBase, SqlExecutor, SqlParams, SqlResult } from '@leyyo/sql';
 
 const log = logger.named('leyyo.outbox.SqlStore');
 
@@ -42,6 +42,26 @@ interface SqlDialect {
   serviceOf?(service: string): string;
   /** Whether one `INSERT` takes several rows; Oracle before 23ai takes one, so they go as a batch. */
   readonly hasMultiRowInsert: boolean;
+  /**
+   * How a claim takes its batch with `FOR UPDATE SKIP LOCKED` (outbox-3), so relays pass each
+   * other's rows instead of racing for them: `statement` in one `UPDATE ... RETURNING`
+   * (PostgreSQL), `transaction` as a locking select and one update in a short `READ COMMITTED`
+   * transaction (MySQL 8, no `RETURNING`). Without it, one conditional update per message.
+   */
+  readonly skipLocked?: 'statement' | 'transaction';
+  /** The parameters as the driver takes them: an array by default, named ones on Spanner. */
+  bind?(params: readonly unknown[]): SqlParams;
+  /** A placeholder that binds a whole number; Spanner infers FLOAT64 for a number, so it casts. */
+  int?(placeholder: string): string;
+  /**
+   * The order of the messages of the alias `a`: `seq` where it grows with each insert, the commit
+   * timestamp and `seq` on Spanner, whose identity columns are bit-reversed (queue-289).
+   */
+  order?(a: string): string;
+  /** The condition that the row `b` was written before the row `o`, in the order of `order`. */
+  older?(b: string, o: string): string;
+  /** Columns and values an insert adds, of a row at `seq`, the place in the writes of the pod. */
+  readonly inserted?: { readonly columns: string; values(seq: number): string };
 }
 
 /**
@@ -147,6 +167,7 @@ const DIALECTS: Readonly<Record<string, SqlDialect>> = {
     limit: (count) => `LIMIT ${String(count)}`,
     addService: ADD_SERVICE,
     hasMultiRowInsert: true,
+    skipLocked: 'statement',
   },
   sqlite: {
     param: () => '?',
@@ -179,6 +200,7 @@ const DIALECTS: Readonly<Record<string, SqlDialect>> = {
     limit: (count) => `LIMIT ${String(count)}`,
     addService: ADD_SERVICE,
     hasMultiRowInsert: true,
+    skipLocked: 'transaction',
   },
   mssql: {
     // An array of parameters binds `@p0`, `@p1`, ... (`@leyyo/sql-mssql`).
@@ -223,7 +245,76 @@ const DIALECTS: Readonly<Record<string, SqlDialect>> = {
     serviceOf: (service) => (service === '' ? ' ' : service),
     hasMultiRowInsert: false,
   },
+  // GoogleSQL: named parameters, `@p1` bound from `p1`; the table and its indexes made through
+  // `updateSchema` (the driver runs every `CREATE` so).
+  spanner: {
+    param: (index) => `@p${String(index)}`,
+    bind: (params) =>
+      Object.fromEntries(params.map((value, index) => [`p${String(index + 1)}`, value])),
+    int: (placeholder) => `CAST(${placeholder} AS INT64)`,
+    now: 'UNIX_MILLIS(CURRENT_TIMESTAMP())',
+    create: (table) => [
+      `CREATE TABLE IF NOT EXISTS ${table} (${SPANNER_COLUMNS}) PRIMARY KEY (id)`,
+      `CREATE INDEX IF NOT EXISTS ix_${table}_outbox_seq ON ${table} (outbox, service, committed_at, seq)`,
+      `CREATE INDEX IF NOT EXISTS ix_${table}_outbox_order_key ON ${table} (outbox, service, order_key, committed_at, seq)`,
+    ],
+    exists: (table) =>
+      `SELECT 1 AS found FROM information_schema.tables WHERE table_schema = '' AND table_name = '${table}'`,
+    hasService: (table) =>
+      `SELECT 1 AS found FROM information_schema.columns WHERE table_schema = '' AND table_name = '${table}' AND column_name = 'service'`,
+    canNotify: false,
+    limit: (count) => `LIMIT ${String(count)}`,
+    addService: (table) =>
+      `ALTER TABLE ${table} ADD COLUMN service STRING(255) NOT NULL DEFAULT ('')`,
+    hasMultiRowInsert: true,
+    order: (a) => `${a}.committed_at, ${a}.seq`,
+    older: (b, o) =>
+      `(${b}.committed_at < ${o}.committed_at OR (${b}.committed_at = ${o}.committed_at AND ${b}.seq < ${o}.seq))`,
+    inserted: {
+      columns: ', committed_at, seq',
+      values: (seq) => `, PENDING_COMMIT_TIMESTAMP(), ${String(seq)}`,
+    },
+  },
 };
+
+/** One claim: the connection, its dialect, the round's owner, the limit and the lease. */
+interface ClaimCall {
+  readonly db: SqlBase;
+  readonly dialect: SqlDialect;
+  readonly owner: string;
+  readonly count: number;
+  readonly lease: number;
+}
+
+/** The columns of a claimed row, of the alias `o`. */
+const CLAIMED_COLUMNS =
+  'o.seq, o.id, o.target, o.connection, o.destination, o.payload, o.order_key, o.correlation_id, o.attempts';
+
+/**
+ * The columns of Spanner (queue-289), by hand: its types differ, `DEFAULT` takes an expression in
+ * parentheses after `NOT NULL`, and the key is `id`. The order is the commit timestamp, then `seq`,
+ * the place of the row in the writes of its pod, for the rows of one transaction.
+ */
+const SPANNER_COLUMNS = [
+  'id STRING(36) NOT NULL',
+  'outbox STRING(63) NOT NULL',
+  "service STRING(255) NOT NULL DEFAULT ('')",
+  'target STRING(63) NOT NULL',
+  'connection STRING(255) NOT NULL',
+  'destination STRING(255) NOT NULL',
+  'payload STRING(MAX) NOT NULL',
+  'order_key STRING(255)',
+  'correlation_id STRING(255)',
+  'created_at INT64 NOT NULL',
+  'attempts INT64 NOT NULL DEFAULT (0)',
+  'retry_at INT64',
+  'parked_at INT64',
+  'failure STRING(255)',
+  'claimed_by STRING(36)',
+  'claimed_until INT64',
+  'committed_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)',
+  'seq INT64 NOT NULL',
+].join(', ');
 
 const TABLE = /^[a-z_][a-z0-9_]{0,47}$/;
 
@@ -376,8 +467,7 @@ export class OutboxSqlStore implements OutboxStore {
     const p = (index: number): string => dialect.param(index);
     const params: unknown[] = [];
     const service = this._serviceIn(dialect);
-    const columns =
-      'id, outbox, service, target, connection, destination, payload, order_key, correlation_id, created_at';
+    const columns = `id, outbox, service, target, connection, destination, payload, order_key, correlation_id, created_at${dialect.inserted?.columns ?? ''}`;
     if (!dialect.hasMultiRowInsert) {
       const one = `INSERT INTO ${this._table} (${columns}) VALUES (${[1, 2, 3, 4, 5, 6, 7, 8, 9].map(p).join(', ')}, ${dialect.now})`;
       await executor.batch(
@@ -409,11 +499,12 @@ export class OutboxSqlStore implements OutboxStore {
         draft.orderKey ?? null,
         draft.correlationId ?? null,
       );
-      return `(${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => p(start + i)).join(', ')}, ${dialect.now})`;
+      const extra = dialect.inserted?.values(OutboxSqlStore._nextSeq()) ?? '';
+      return `(${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => p(start + i)).join(', ')}, ${dialect.now}${extra})`;
     });
     const insert = `INSERT INTO ${this._table} (${columns}) VALUES ${rows.join(', ')}`;
     if (!dialect.canNotify) {
-      await executor.execute(insert, params);
+      await executor.execute(insert, this._paramsOf(dialect, params));
       return;
     }
     // One statement: the NOTIFY is part of the caller's transaction, so the relays of the other
@@ -551,16 +642,186 @@ export class OutboxSqlStore implements OutboxStore {
   }
 
   /**
-   *
+   * Claims the due messages, oldest first: with `FOR UPDATE SKIP LOCKED` in one statement or one
+   * short transaction where the dialect has it (outbox-3), otherwise with one conditional update
+   * per message.
    */
   async claim(owner: string, limit: number, leaseMs: number): Promise<readonly OutboxRow[]> {
     const { db, dialect } = await this._resolve();
+    const call: ClaimCall = {
+      db,
+      dialect,
+      owner,
+      count: Math.max(1, Math.floor(limit)),
+      lease: Math.max(1, Math.floor(leaseMs)),
+    };
+    if (dialect.skipLocked === 'statement') {
+      return this._claimInStatement(call);
+    }
+    if (dialect.skipLocked === 'transaction') {
+      return this._claimInTransaction(call);
+    }
+    return this._claimEach(call);
+  }
+
+  /**
+   * The condition of a claimable row `o`: of this outbox and application (parameters 1 and 2),
+   * due, not parked, not claimed, and every older message of its key due and unclaimed too.
+   */
+  private _claimable(dialect: SqlDialect): string {
     const p = (index: number): string => dialect.param(index);
+    const now = dialect.now;
+    return `o.outbox = ${p(1)} AND o.service = ${p(2)} AND o.parked_at IS NULL AND (o.retry_at IS NULL OR o.retry_at <= ${now}) AND (o.claimed_until IS NULL OR o.claimed_until <= ${now}) AND (o.order_key IS NULL OR NOT EXISTS (SELECT 1 FROM ${this._table} b WHERE b.outbox = o.outbox AND b.service = o.service AND b.order_key = o.order_key AND ${this._older(dialect, 'b', 'o')} AND (b.parked_at IS NOT NULL OR b.retry_at > ${now} OR b.claimed_until > ${now})))`;
+  }
+
+  /**
+   * PostgreSQL: one `UPDATE ... RETURNING` over the rows its `FOR UPDATE SKIP LOCKED` select
+   * locked. A keyed row is taken only when every older row of its key that still exists was
+   * locked by the same select: an older one that another relay holds (skipped as locked, or
+   * claimed meanwhile) holds the later ones back, so the order of a key holds also when relays
+   * claim at once.
+   */
+  private async _claimInStatement(call: ClaimCall): Promise<readonly OutboxRow[]> {
+    const { db, dialect, owner, count, lease } = call;
+    const p = (index: number): string => dialect.param(index);
+    const t = this._table;
+    const statement = `WITH picked AS (SELECT o.seq, o.order_key FROM ${t} o WHERE ${this._claimable(dialect)} ORDER BY o.seq ${dialect.limit(count)} FOR UPDATE SKIP LOCKED), taken AS (SELECT k.seq FROM picked k WHERE k.order_key IS NULL OR NOT EXISTS (SELECT 1 FROM ${t} b WHERE b.outbox = ${p(1)} AND b.service = ${p(2)} AND b.order_key = k.order_key AND b.seq < k.seq AND b.seq NOT IN (SELECT seq FROM picked))) UPDATE ${t} o SET claimed_by = ${p(3)}, claimed_until = ${dialect.now} + ${p(4)} FROM taken WHERE o.seq = taken.seq RETURNING ${CLAIMED_COLUMNS}`;
+    try {
+      const answer = await db.execute(statement, [
+        this._outbox,
+        this._serviceIn(dialect),
+        owner,
+        lease,
+      ]);
+      return await this._claimedOf(answer.rows);
+    } catch (e) {
+      // The statement may have committed even if the driver lost its response.
+      await this._releaseOwner(db, dialect, owner);
+      throw e;
+    }
+  }
+
+  /**
+   * MySQL 8: a `FOR UPDATE SKIP LOCKED` select, the keys whose older rows it did not lock, and one
+   * update of the rows it takes, in a `READ COMMITTED` transaction (no gap locks that would hold up
+   * the writers' inserts). The order of a key holds as in `_claimInStatement`.
+   */
+  private async _claimInTransaction(call: ClaimCall): Promise<readonly OutboxRow[]> {
+    const { db, dialect, owner, count, lease } = call;
+    const p = (index: number): string => dialect.param(index);
+    const t = this._table;
+    const service = this._serviceIn(dialect);
+    try {
+      const rows = await db.transaction(
+        async (tx) => {
+          const picked = (
+            await tx.execute(
+              `SELECT ${CLAIMED_COLUMNS} FROM ${t} o WHERE ${this._claimable(dialect)} ORDER BY o.seq ${dialect.limit(count)} FOR UPDATE SKIP LOCKED`,
+              [this._outbox, service],
+            )
+          ).rows.map((r) => this._rowOf(r));
+          if (picked.length === 0) {
+            return [];
+          }
+          const seqs = picked.map((r) => Number(r['seq']));
+          const keys = [...new Set(picked.flatMap((r) => this._textOf(r['order_key']) ?? []))];
+          // The oldest row of each picked key that the select did not lock: the later ones wait.
+          // Read through the index of the order (outbox, service, seq): on the primary key, which
+          // MySQL picks for the ranges of `NOT IN`, the scan walks every deleted row not purged
+          // yet, from the first, and took 20 ms of a claim of 100 behind a busy relay.
+          const firstMissing = new Map<string, number>();
+          if (keys.length > 0) {
+            const keyParams = keys.map((_k, index) => p(index + 3)).join(', ');
+            const seqParams = seqs.map((_s, index) => p(index + 3 + keys.length)).join(', ');
+            const missing = await tx.execute(
+              `SELECT order_key, MIN(seq) AS first FROM ${t} FORCE INDEX (ix_${t}_outbox_seq) WHERE outbox = ${p(1)} AND service = ${p(2)} AND order_key IN (${keyParams}) AND seq NOT IN (${seqParams}) AND seq < ${p(3 + keys.length + seqs.length)} GROUP BY order_key`,
+              [this._outbox, service, ...keys, ...seqs, Math.max(...seqs)],
+            );
+            for (const raw of missing.rows.map((r) => this._rowOf(r))) {
+              firstMissing.set(String(raw['order_key']), Number(raw['first']));
+            }
+          }
+          const taken = picked.filter((r) => {
+            const key = this._textOf(r['order_key']);
+            const first = key === undefined ? undefined : firstMissing.get(key);
+            return first === undefined || Number(r['seq']) < first;
+          });
+          if (taken.length > 0) {
+            await tx.execute(
+              `UPDATE ${t} SET claimed_by = ${p(1)}, claimed_until = ${dialect.now} + ${p(2)} WHERE seq IN (${taken.map((_r, index) => p(index + 3)).join(', ')})`,
+              [owner, lease, ...taken.map((r) => Number(r['seq']))],
+            );
+          }
+          return taken;
+        },
+        { isolation: 'read-committed' },
+      );
+      return await this._claimedOf(rows);
+    } catch (e) {
+      // The commit may have happened even if the driver lost its response.
+      await this._releaseOwner(db, dialect, owner);
+      throw e;
+    }
+  }
+
+  /** The claimed rows as `OutboxRow`, oldest first. */
+  private async _claimedOf(rows: readonly Record<string, unknown>[]): Promise<OutboxRow[]> {
+    const sorted = rows
+      .map((r) => this._rowOf(r))
+      .sort((a, b) => Number(a['seq']) - Number(b['seq']));
+    const claimed: OutboxRow[] = [];
+    for (const raw of sorted) {
+      claimed.push(await this._claimedRowOf(raw, Number(raw['attempts'] ?? 0)));
+    }
+    return claimed;
+  }
+
+  /** A claimed row (columns in lower case) as `OutboxRow`. */
+  private async _claimedRowOf(raw: Record<string, unknown>, attempts: number): Promise<OutboxRow> {
+    return {
+      id: String(raw['id']),
+      target: String(raw['target']),
+      connection: String(raw['connection']),
+      destination: String(raw['destination']),
+      payload: await this._textIn(raw['payload']),
+      orderKey: this._textOf(raw['order_key']),
+      correlationId: this._textOf(raw['correlation_id']),
+      attempts,
+    };
+  }
+
+  /**
+   * Gives back every row of a claim that failed in one statement or transaction; its owner is new
+   * for each round, so it names only that claim's rows. A failure is logged: the rows come free at
+   * the end of the lease.
+   */
+  private async _releaseOwner(db: SqlBase, dialect: SqlDialect, owner: string): Promise<void> {
+    const p = (index: number): string => dialect.param(index);
+    try {
+      await db.execute(
+        `UPDATE ${this._table} SET claimed_by = NULL, claimed_until = NULL WHERE outbox = ${p(1)} AND service = ${p(2)} AND claimed_by = ${p(3)}`,
+        [this._outbox, this._serviceIn(dialect), owner],
+      );
+    } catch (e) {
+      log.warn('a failed SQL outbox claim could not be released', BaseError.cast(e), {
+        outbox: this._outbox,
+      });
+    }
+  }
+
+  /**
+   * One conditional update per selected message (SQLite, SQL Server, Oracle): a message another
+   * relay took after the select is passed, and so are the later ones of its key.
+   */
+  private async _claimEach(call: ClaimCall): Promise<readonly OutboxRow[]> {
+    const { db, dialect, owner, count, lease } = call;
+    const p = (index: number): string => dialect.param(index);
+    const n = (index: number): string => this._int(dialect, index);
     const t = this._table;
     const now = dialect.now;
     const found = await db.execute(
-      `SELECT o.id, o.target, o.connection, o.destination, o.payload, o.order_key, o.correlation_id, o.attempts FROM ${t} o WHERE o.outbox = ${p(1)} AND o.service = ${p(2)} AND o.parked_at IS NULL AND (o.retry_at IS NULL OR o.retry_at <= ${now}) AND (o.claimed_until IS NULL OR o.claimed_until <= ${now}) AND (o.order_key IS NULL OR NOT EXISTS (SELECT 1 FROM ${t} b WHERE b.outbox = o.outbox AND b.service = o.service AND b.order_key = o.order_key AND b.seq < o.seq AND (b.parked_at IS NOT NULL OR b.retry_at > ${now} OR b.claimed_until > ${now}))) ORDER BY o.seq ${dialect.limit(Math.max(1, Math.floor(limit)))}`,
-      [this._outbox, this._serviceIn(dialect)],
+      `SELECT ${CLAIMED_COLUMNS} FROM ${t} o WHERE ${this._claimable(dialect)} ORDER BY ${dialect.order?.('o') ?? 'o.seq'} ${dialect.limit(count)}`,
+      this._paramsOf(dialect, [this._outbox, this._serviceIn(dialect)]),
     );
     const claimed: OutboxRow[] = [];
     // Keys with a selected message this claim did not take: their later ones wait behind it.
@@ -574,8 +835,8 @@ export class OutboxSqlStore implements OutboxStore {
       }
       const taken = await db
         .execute(
-          `UPDATE ${t} SET claimed_by = ${p(1)}, claimed_until = ${now} + ${p(2)} WHERE id = ${p(3)} AND attempts = ${p(4)} AND parked_at IS NULL AND (retry_at IS NULL OR retry_at <= ${now}) AND (claimed_until IS NULL OR claimed_until <= ${now})`,
-          [owner, Math.max(1, Math.floor(leaseMs)), id, attempts],
+          `UPDATE ${t} SET claimed_by = ${p(1)}, claimed_until = ${now} + ${n(2)} WHERE id = ${p(3)} AND attempts = ${n(4)} AND parked_at IS NULL AND (retry_at IS NULL OR retry_at <= ${now}) AND (claimed_until IS NULL OR claimed_until <= ${now})`,
+          this._paramsOf(dialect, [owner, lease, id, attempts]),
         )
         .catch(async (error: unknown) => {
           // The current update may have committed even if the driver lost its response.
@@ -592,16 +853,7 @@ export class OutboxSqlStore implements OutboxStore {
         }
         continue;
       }
-      claimed.push({
-        id,
-        target: String(raw['target']),
-        connection: String(raw['connection']),
-        destination: String(raw['destination']),
-        payload: await this._textIn(raw['payload']),
-        orderKey,
-        correlationId: this._textOf(raw['correlation_id']),
-        attempts,
-      });
+      claimed.push(await this._claimedRowOf(raw, attempts));
     }
     return claimed;
   }
@@ -616,7 +868,7 @@ export class OutboxSqlStore implements OutboxStore {
     try {
       await db.execute(
         `UPDATE ${this._table} SET claimed_by = NULL, claimed_until = NULL WHERE claimed_by = ${dialect.param(1)} AND id IN (${placeholders})`,
-        [owner, ...ids],
+        this._paramsOf(dialect, [owner, ...ids]),
       );
     } catch (e) {
       // If the database is still unavailable, these claims can be recovered after expiry.
@@ -634,7 +886,7 @@ export class OutboxSqlStore implements OutboxStore {
     const { db, dialect } = await this._resolve();
     const answer = await db.execute(
       `DELETE FROM ${this._table} WHERE id = ${dialect.param(1)} AND claimed_by = ${dialect.param(2)}`,
-      [id, owner],
+      this._paramsOf(dialect, [id, owner]),
     );
     return answer.affected === 1;
   }
@@ -646,7 +898,7 @@ export class OutboxSqlStore implements OutboxStore {
     const { db, dialect } = await this._resolve();
     await db.execute(
       `UPDATE ${this._table} SET claimed_by = NULL, claimed_until = NULL WHERE id = ${dialect.param(1)} AND claimed_by = ${dialect.param(2)}`,
-      [id, owner],
+      this._paramsOf(dialect, [id, owner]),
     );
   }
 
@@ -661,7 +913,7 @@ export class OutboxSqlStore implements OutboxStore {
     const { db, dialect } = await this._resolve();
     const p = (index: number): string => dialect.param(index);
     const isParked = failure.retryAfterMs === undefined;
-    const retryAt = isParked ? 'NULL' : `${dialect.now} + ${p(3)}`;
+    const retryAt = isParked ? 'NULL' : `${dialect.now} + ${this._int(dialect, 3)}`;
     const parkedAt = isParked ? dialect.now : 'NULL';
     const params: unknown[] = [failure.attempts, failure.name.slice(0, 255)];
     if (!isParked) {
@@ -670,8 +922,8 @@ export class OutboxSqlStore implements OutboxStore {
     const at = params.length;
     params.push(id, owner);
     await db.execute(
-      `UPDATE ${this._table} SET attempts = ${p(1)}, failure = ${p(2)}, retry_at = ${retryAt}, parked_at = ${parkedAt}, claimed_by = NULL, claimed_until = NULL WHERE id = ${p(at + 1)} AND claimed_by = ${p(at + 2)}`,
-      params,
+      `UPDATE ${this._table} SET attempts = ${this._int(dialect, 1)}, failure = ${p(2)}, retry_at = ${retryAt}, parked_at = ${parkedAt}, claimed_by = NULL, claimed_until = NULL WHERE id = ${p(at + 1)} AND claimed_by = ${p(at + 2)}`,
+      this._paramsOf(dialect, params),
     );
   }
 
@@ -682,12 +934,37 @@ export class OutboxSqlStore implements OutboxStore {
     const { db, dialect } = await this._resolve();
     const answer: SqlResult = await db.execute(
       `SELECT COUNT(*) AS total, SUM(CASE WHEN parked_at IS NULL THEN 0 ELSE 1 END) AS parked FROM ${this._table} WHERE outbox = ${dialect.param(1)} AND service = ${dialect.param(2)}`,
-      [this._outbox, this._serviceIn(dialect)],
+      this._paramsOf(dialect, [this._outbox, this._serviceIn(dialect)]),
     );
     const row = this._rowOf(answer.rows[0] ?? {});
     const total = Number(row['total'] ?? 0);
     const parked = Number(row['parked'] ?? 0);
     return { backlog: total - parked, parked };
+  }
+
+  /** The parameters as the dialect's driver takes them (`bind`). */
+  private _paramsOf(dialect: SqlDialect, params: readonly unknown[]): SqlParams {
+    return dialect.bind?.(params) ?? [...params];
+  }
+
+  /** The placeholder of the parameter at `index` that binds a whole number (`int`). */
+  private _int(dialect: SqlDialect, index: number): string {
+    const placeholder = dialect.param(index);
+    return dialect.int?.(placeholder) ?? placeholder;
+  }
+
+  /** The condition that the row `b` was written before the row `o` (`older`). */
+  private _older(dialect: SqlDialect, b: string, o: string): string {
+    return dialect.older?.(b, o) ?? `${b}.seq < ${o}.seq`;
+  }
+
+  /** The writes of this process, counted: the place of a row in the order of Spanner. */
+  private static _written = 0;
+
+  /** The next place of a row written by this process (`inserted` of Spanner). */
+  private static _nextSeq(): number {
+    OutboxSqlStore._written += 1;
+    return OutboxSqlStore._written;
   }
 
   /**
@@ -755,7 +1032,7 @@ export class OutboxSqlStore implements OutboxStore {
           sql: this._sqlName,
           tech,
           hint: `The outbox writes its own statements; it knows ${Object.keys(DIALECTS).join(', ')}.`,
-          fix: 'Name a SQL connection of PostgreSQL, MySQL or SQLite.',
+          fix: 'Name a SQL connection of PostgreSQL, MySQL, SQLite, SQL Server, Oracle or Spanner.',
         },
       );
     }

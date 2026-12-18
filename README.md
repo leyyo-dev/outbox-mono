@@ -49,7 +49,7 @@ Workspaces (each versions on its own; base and testing stable, the SQL and docum
 - `workspaces/testing`: `@leyyo/outbox-testing`, the shared store tests on Vitest
   (`outboxStoreSuite`), a dev dependency of tests only (`x-be-component`).
 - `workspaces/sql`: `@leyyo/outbox-sql`, the store on a connection of `@leyyo/sql`: PostgreSQL,
-  MySQL, SQLite (`x-be-component`).
+  MySQL, SQLite, SQL Server, Oracle, Spanner (`x-be-component`).
 - `workspaces/document`: `@leyyo/outbox-document`, the store on a document store of
   `@leyyo/document` with transactions: MongoDB, Couchbase, Cosmos DB, DynamoDB, Firestore
   (`x-be-component`).

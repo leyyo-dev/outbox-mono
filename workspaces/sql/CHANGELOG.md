@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.8 (2026-12-18)
+
+outbox-sql: SKIP LOCKED claims on PostgreSQL and MySQL (outbox-3), Spanner by commit timestamp (queue-289)
+
 ## 0.1.7 (2026-12-17)
 
 SQL outbox on SQL Server and Oracle (queue-289)
