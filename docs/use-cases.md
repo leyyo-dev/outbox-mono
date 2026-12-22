@@ -72,3 +72,23 @@ timestamp is the one value that grows with the commits. Rows of one transaction 
 counter of the pod orders them; rows of two transactions with the same timestamp were concurrent,
 and either order is right. Spanner has no `SKIP LOCKED`, so the claim stays one conditional update
 per message.
+
+## A message that is worthless once late: a deadline through the outbox (2026-12-23)
+
+**Situation.** A service writes "send the pickup reminder" with the order, in one transaction. The
+broker is down for an hour; the relay then sends a reminder for a pickup that has passed.
+
+**In NestJS.** No outbox and no message deadline in the framework; a hand-written outbox table gets
+an `expires_at` column and the consumer a check of its own.
+
+**What Leyyo offers.** `publish` and `enqueue` of an outbox take the `deadline` of `@leyyo/broker`
+and `@leyyo/queue` (server-441). It is a point in time, never a time left, so the wait in the outbox
+does not stretch it; the relay hands it on and the consumer side does not run a late message
+(outbox-t103, outbox-t104, outbox-t105).
+
+```ts
+await outboxes.get().in(tx).publish('orders.pickup-reminder', { orderId }, { deadline: pickupAt });
+```
+
+**What it does not bring.** The relay still sends a message whose deadline passed; the broker or
+the queue is the one that ends it, by its own rule (dead letters, `failed`).

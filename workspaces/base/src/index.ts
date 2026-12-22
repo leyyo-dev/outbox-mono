@@ -18,6 +18,7 @@ export {
 export type {
   OutboxCallOptions,
   OutboxEmitOptions,
+  OutboxEnqueueInput,
   OutboxEnqueueOptions,
   OutboxPublishOptions,
   OutboxSendOptions,

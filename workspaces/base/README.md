@@ -70,6 +70,19 @@ cannot open fails it), starts the relays once the start succeeded, and stops the
 Each answers the message's id; it travels as the `event-id` header, so a consumer drops a second
 copy (delivery is at least once).
 
+A message can wait in the outbox, so `publish` and `enqueue` take a `deadline` (a `Date` or epoch
+milliseconds), the one of `publish` of `@leyyo/broker` and `add` of `@leyyo/queue`: it is kept as a
+point in time and handed on when the relay sends, and the consumer does not run a message that
+comes past it (outbox-t103, outbox-t104). A deadline that is no time is refused at the write
+(outbox-t105).
+
+```ts
+await outboxes
+  .get()
+  .in(tx)
+  .publish('orders.order-created', { id }, { deadline: new Date(Date.now() + 15 * 60_000) });
+```
+
 ### Webhooks and HTTP calls
 
 ```ts

@@ -420,6 +420,64 @@ describe('outbox', () => {
     assert.equal(queues.get(), queue);
   });
 
+  test('[outbox-t103] a broker message carries its deadline, kept as a point in time while it waits', async () => {
+    const broker = BrokerMemory.create().configure({}).attach();
+    const lifecycle = testTool.lifecycle([BrokerHost, OutboxHost]);
+    await lifecycle.start();
+    onTestFinished(async () => {
+      await lifecycle.stop();
+    });
+    const heard: BrokerMessage[] = [];
+    await broker.subscribe({
+      topics: 'orders.order-created',
+      purpose: 'outbox-test',
+      handler: (message) => {
+        heard.push(message);
+        return Promise.resolve();
+      },
+    });
+    const deadline = new Date(Date.now() + 60_000);
+    await outboxes.get().in().publish('orders.order-created', { total: 3 }, { deadline });
+    await testTool.until(() => heard.length === 1);
+    assert.equal(heard[0]?.headers['Deadline'], deadline.toISOString());
+  });
+
+  test('[outbox-t104] a queue job carries its deadline, given as a Date or epoch milliseconds', async () => {
+    const queue = QueueMemory.create().configure({}).attach();
+    const lifecycle = testTool.lifecycle([QueueHost, OutboxHost]);
+    await lifecycle.start();
+    onTestFinished(async () => {
+      await lifecycle.stop();
+    });
+    const deadline = new Date(Date.now() + 60_000);
+    await outboxes
+      .get()
+      .in()
+      .enqueue('billing.send-invoice', { data: { orderId: 'o1' }, deadline });
+    await outboxes
+      .get()
+      .in()
+      .enqueue('billing.send-invoice', { data: { orderId: 'o2' }, deadline: deadline.getTime() });
+    await testTool.until(() => queue.native.size === 2);
+    testMatch.same(
+      [...queue.native.values()].map((i) => i.wire.headers['Deadline']),
+      [deadline.toISOString(), deadline.toISOString()],
+    );
+  });
+
+  test('[outbox-t105] a deadline that is no time is refused at the write', async () => {
+    outboxes.attach('billing', memoryOutboxStore());
+    const outbox = outboxes.get('billing').in();
+    await assert.rejects(
+      outbox.publish('orders.order-created', {}, { deadline: new Date('never') }),
+      testMatch.error({ code: 'leyyo.outbox.invalid-input' }),
+    );
+    await assert.rejects(
+      outbox.enqueue('billing.send-invoice', { data: {}, deadline: Number.NaN }),
+      testMatch.error({ code: 'leyyo.outbox.invalid-input' }),
+    );
+  });
+
   test.each([false, true])(
     '[outbox-t54] a store opening across stop cannot start its relay (late attachment=%s)',
     async (lateAttachment) => {

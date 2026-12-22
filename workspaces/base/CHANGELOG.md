@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.11 (2026-12-23)
+
+outbox: publish and enqueue take a deadline, kept as a point in time and handed on by the relay (server-441)
+
 ## 2.0.10 (2026-12-17)
 
 Edge ticks: the round leyyo.outbox.relays of scheduledRounds empties the outboxes (queue-290)

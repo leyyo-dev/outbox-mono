@@ -62,11 +62,18 @@ interface BrokerPayload {
   readonly data: unknown;
   readonly dataVersion?: number;
   readonly headers?: Readonly<Record<string, string>>;
+  /** Epoch milliseconds. */
+  readonly deadline?: number;
 }
 
 /** The payload of a queue job, as `enqueue` of an outbox writes it. */
 interface QueuePayload {
-  readonly input: { readonly data: unknown; readonly headers?: Readonly<Record<string, string>> };
+  readonly input: {
+    readonly data: unknown;
+    readonly headers?: Readonly<Record<string, string>>;
+    /** Epoch milliseconds. */
+    readonly deadline?: number;
+  };
 }
 
 /** Publishes to a broker connection of `@leyyo/broker`, loaded with the first message. */

@@ -22,6 +22,25 @@ export interface OutboxPublishOptions {
   readonly dataVersion?: number;
   /** Own headers; `event-id` is written by the outbox. */
   readonly headers?: Readonly<Record<string, string>>;
+  /**
+   * The time after which the message is not run anymore (`deadline` of `publish` of
+   * `@leyyo/broker`): a `Date` or epoch milliseconds. A message can wait in the outbox, so give it
+   * as a point in time; it is kept as epoch milliseconds and handed on when the relay publishes.
+   */
+  readonly deadline?: Date | number;
+}
+
+/** A job as `enqueue` takes it: `data`, own headers and the deadline of `add` of `@leyyo/queue`. */
+export interface OutboxEnqueueInput {
+  /** The data of the job; it must survive JSON. */
+  readonly data: unknown;
+  /** Own headers; `event-id` is written by the outbox. */
+  readonly headers?: Readonly<Record<string, string>>;
+  /**
+   * The time after which the job is not run anymore (`deadline` of `add` of `@leyyo/queue`): a
+   * `Date` or epoch milliseconds, kept as epoch milliseconds and handed on when the relay adds it.
+   */
+  readonly deadline?: Date | number;
 }
 
 /** A queue job written into the outbox: `add` of `@leyyo/queue` once sent. */
@@ -65,6 +84,7 @@ export interface OutboxWriter {
   /**
    * Writes a broker message; it is published once the transaction committed. Answers its outbox
    * id, sent as the `event-id` header.
+   * @throws {DeveloperError} `leyyo.outbox.invalid-input` for a deadline that is no time.
    */
   publish(topic: string, data: unknown, options?: OutboxPublishOptions): Promise<string>;
   /**
@@ -73,7 +93,7 @@ export interface OutboxWriter {
    */
   enqueue(
     queue: string,
-    input: { readonly data: unknown; readonly headers?: Readonly<Record<string, string>> },
+    input: OutboxEnqueueInput,
     options?: OutboxEnqueueOptions,
   ): Promise<string>;
   /**
@@ -128,20 +148,49 @@ export class OutboxWriterImpl implements OutboxWriter {
 
   publish(topic: string, data: unknown, options: OutboxPublishOptions = {}): Promise<string> {
     const { connection, key, dataVersion, headers } = options;
+    const deadline = this._deadlineOf(options.deadline, topic);
+    if (deadline instanceof DeveloperError) {
+      return Promise.reject(deadline);
+    }
     return this._write(
       'broker',
       topic,
-      { key, data, dataVersion, headers },
+      { key, data, dataVersion, headers, deadline },
       { connection, orderKey: key },
     );
   }
 
   enqueue(
     queue: string,
-    input: { readonly data: unknown; readonly headers?: Readonly<Record<string, string>> },
+    input: OutboxEnqueueInput,
     options: OutboxEnqueueOptions = {},
   ): Promise<string> {
-    return this._write('queue', queue, { input }, options);
+    const deadline = this._deadlineOf(input.deadline, queue);
+    if (deadline instanceof DeveloperError) {
+      return Promise.reject(deadline);
+    }
+    return this._write('queue', queue, { input: { ...input, deadline } }, options);
+  }
+
+  /**
+   * A deadline as the store keeps it: epoch milliseconds, since a `Date` would come back from
+   * JSON as text. `undefined` stays out of the JSON; a time that is none is refused at the write,
+   * not when the relay sends.
+   */
+  private _deadlineOf(
+    deadline: Date | number | undefined,
+    destination: string,
+  ): number | undefined | DeveloperError {
+    if (deadline === undefined) {
+      return undefined;
+    }
+    const at = deadline instanceof Date ? deadline.getTime() : deadline;
+    return Number.isFinite(at)
+      ? at
+      : new DeveloperError('leyyo.outbox.invalid-input', 'A deadline is a point in time', {
+          destination,
+          fix: 'Give a valid Date or epoch milliseconds: { deadline: new Date(Date.now() + 60_000) }; leave it out for a message without a deadline.',
+        });
   }
 
   emit(type: string, data: unknown, options: OutboxEmitOptions): Promise<string> {
