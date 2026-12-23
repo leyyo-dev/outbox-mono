@@ -24,11 +24,20 @@ import type { OutboxStats, OutboxStore, OutboxTransaction } from './store.ts';
 /** The name of the outbox `outboxes.get()` answers without a name. */
 export const OUTBOX_DEFAULT_NAME = 'main';
 
+/** What a memory outbox risks on every host. */
+const MEMORY_RISK =
+  'A memory outbox sends after the commit but loses the messages it holds when the pod dies';
+
+/** The second risk under `isolateBackgroundWorkHost`, where a message waits for a tick. */
+const MEMORY_RISK_ON_ISOLATE = `${MEMORY_RISK}, and on this host (isolateBackgroundWorkHost, tick-only) also when the platform ends the isolate before a tick sends them`;
+
 /** How an outbox is attached: the tuning of its relay and the exception of a memory outbox. */
 export interface OutboxAttachOptions extends OutboxRelayOptions {
   /**
-   * Lets a memory outbox run outside `development` and `test`, with the reason; it loses what it
-   * holds when the pod dies. `OUTBOX_MEMORY_REASON` does the same for every memory outbox.
+   * Lets a memory outbox run outside `development` and `test`, with the reason (a text that is not
+   * empty; read, never judged); it loses what it holds when the pod dies and, under
+   * `isolateBackgroundWorkHost`, when the isolate ends before a tick. `OUTBOX_MEMORY_REASON` does
+   * the same for every memory outbox; the one reason covers both risks.
    */
   readonly memory?: { readonly reason: string };
 }
@@ -386,38 +395,57 @@ class OutboxesImpl implements Outboxes {
     log.info('outbox started', { outbox: outbox.name, store: outbox.store.name });
   }
 
-  /** Design section 3: a warning in `development` and `test`, a reason everywhere else. */
+  /**
+   * Design section 3 and the rule "not preferred is not forbidden": a warning in `development` and
+   * `test`, a reason everywhere else, never a refusal a reason cannot lift. Under
+   * `isolateBackgroundWorkHost` (`isTickOnly`) the same one reason covers the second risk of the
+   * setup, named in the error and in the line of the log: an isolate ended before a tick.
+   */
   private _checkMemory(outbox: OutboxImpl): void {
     const environment = deployment.environment;
+    const isTickOnly = OutboxRelay.isTickOnly;
+    const risk = isTickOnly ? MEMORY_RISK_ON_ISOLATE : MEMORY_RISK;
     if (environment === 'development' || environment === 'test') {
       developerWarnings.warn(
         'leyyo.outbox.memory',
         `The outbox ${outbox.name} keeps its messages in memory`,
         {
           outbox: outbox.name,
-          hint: 'A memory outbox sends after the commit but loses what it holds when the pod dies; outside development and test it needs a reason.',
+          hint: `${risk}; outside development and test it needs a reason.`,
           fix: `Attach a store: OutboxSql.create('${outbox.name}').configure({ sql: 'main' }).attach() of @leyyo/outbox-sql.`,
         },
       );
       return;
     }
-    const reason = outbox.options.memory?.reason ?? config.get(OutboxMemoryConfig).reason;
-    if (reason === undefined || reason.trim() === '') {
+    // The option first, the variable second; an empty text of one never hides the other.
+    const reason = [outbox.options.memory?.reason, config.get(OutboxMemoryConfig).reason].find(
+      (i) => typeof i === 'string' && i.trim() !== '',
+    );
+    if (reason === undefined) {
       throw new DeveloperError(
         'leyyo.outbox.memory-refused',
-        `The outbox ${outbox.name} would keep its messages in memory in ${environment}`,
+        `The outbox ${outbox.name} would keep its messages in memory in ${environment}${isTickOnly ? ' on an isolate host' : ''}`,
         {
           outbox: outbox.name,
           environment,
-          hint: 'A memory outbox loses the messages it holds when the pod dies, so it runs outside development and test only with a stated reason.',
-          fix: `For an application that runs one pod, state why memory is fine; one line is enough:\nOUTBOX_MEMORY_REASON='one pod'\n(or attachMemory('${outbox.name}', { memory: { reason: 'one pod' } })). With several pods, attach a shared store: OutboxSql.create('${outbox.name}').configure({ sql: 'main' }).attach().`,
+          isTickOnly,
+          hint: `${risk}, so it runs outside development and test only with a stated reason.`,
+          fix: isTickOnly
+            ? `State why memory is fine on this host; one line is enough:\nOUTBOX_MEMORY_REASON='messages that may be lost'\n(or attachMemory('${outbox.name}', { memory: { reason: 'messages that may be lost' } })). To keep the messages of an isolate that ends, attach a stored outbox: OutboxSql.create('${outbox.name}').configure({ sql: 'main' }).attach() of @leyyo/outbox-sql.`
+            : `For an application that runs one pod, state why memory is fine; one line is enough:\nOUTBOX_MEMORY_REASON='one pod'\n(or attachMemory('${outbox.name}', { memory: { reason: 'one pod' } })). With several pods, attach a shared store: OutboxSql.create('${outbox.name}').configure({ sql: 'main' }).attach().`,
         },
       );
     }
     developerWarnings.warn(
       'leyyo.outbox.memory.exception',
-      `The outbox ${outbox.name} keeps its messages in memory in ${environment}`,
-      { outbox: outbox.name, environment, reason },
+      `The outbox ${outbox.name} keeps its messages in memory in ${environment}${isTickOnly ? ' on an isolate host' : ''}`,
+      {
+        outbox: outbox.name,
+        environment,
+        reason,
+        isTickOnly,
+        hint: `The reason is taken as given and cannot be checked. ${risk}.`,
+      },
     );
   }
 

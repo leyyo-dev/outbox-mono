@@ -113,4 +113,5 @@ code is the same on Node.js and on the edge.
 
 **What it does not bring.** A write is not sent right after its commit there: it waits for the next
 tick, so the delay is the period of the cron. A memory outbox holds its messages only as long as
-its isolate lives.
+its isolate lives; outside development and test it runs there with a stated reason
+(`OUTBOX_MEMORY_REASON`), like on Node.js, and the start says what it risks.

@@ -6,8 +6,9 @@ import { FQN } from '../namespace.ts';
 export class OutboxMemoryConfig {
   /**
    * `OUTBOX_MEMORY_REASON`: why a memory outbox is fine in this environment (a demo, a preview
-   * deploy). A memory outbox loses what it holds when the pod dies; without a reason it refuses
-   * to start outside `development` and `test`.
+   * deploy, messages that may be lost on an edge host). A memory outbox loses what it holds when
+   * the pod dies and, under `isolateBackgroundWorkHost`, when the isolate ends before a tick;
+   * without a reason it refuses to start outside `development` and `test`.
    */
   @Field('string | undefined')
   reason?: string;

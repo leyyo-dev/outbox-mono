@@ -175,12 +175,20 @@ OutboxSql.create('billing').configure({ sql: 'billing', batchSize: 50, maxAttemp
 
 Without an attached store, `outboxes.get()` makes a memory outbox: it keeps the messages in the
 process and sends them after the commit (`afterCommit` of a `@leyyo/sql` transaction, at once
-without one). A pod that dies loses what it held, so:
+without one). A pod that dies loses what it held. It is not the setup leyyo prefers, and it is not
+forbidden: outside `development` and `test` it runs when you state a reason, and nothing more is
+asked.
 
 - in `development` and `test` it runs with the developer warning `leyyo.outbox.memory`;
-- elsewhere the start fails with `leyyo.outbox.memory-refused`, unless `memory: { reason }` is
-  given to `attachMemory` or `OUTBOX_MEMORY_REASON` is set; then it warns once
-  (`leyyo.outbox.memory.exception`).
+- elsewhere the start fails with `leyyo.outbox.memory-refused` until a reason is stated, by one
+  line: `OUTBOX_MEMORY_REASON='one pod'`, or `memory: { reason: 'one pod' }` given to
+  `attachMemory`. The reason is a text that is not empty; it is read, never judged, and logged once
+  at the start (`leyyo.outbox.memory.exception`). An application of several pods attaches a stored
+  outbox instead (`@leyyo/outbox-sql`).
+- on an edge or function host (`isolateBackgroundWorkHost`, tick-only) a memory outbox is allowed
+  the same way, by the same one reason. It has a second risk there: its messages wait for a tick
+  of the same isolate, and an isolate the platform ends before that tick loses them. The error and
+  the line of the log name that risk and carry `isTickOnly: true` (outbox-t113 to outbox-t116).
 - a memory `main` made by the first write after the start is checked when it is made: refused, the
   write fails with `leyyo.outbox.memory-refused` (and its transaction with it), so no message is
   kept that would never be sent (outbox-t39).

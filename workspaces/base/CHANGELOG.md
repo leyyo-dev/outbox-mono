@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.13 (2026-12-23)
+
+a memory outbox on an isolate host runs by the one reason and names its risk; an empty reason option no longer hides OUTBOX_MEMORY_REASON (prd.12)
+
 ## 2.0.12 (2026-12-23)
 
 the relay runs at the ticks only on an isolate host; a second tick never joins a running one (entity-648)

@@ -55,7 +55,18 @@ An outbox without a store keeps its messages in memory and sends them after the 
 - in any other environment (`deployment.environment`, `production` until stated) it refuses to
   start unless `memory: { reason }` is given in code or `OUTBOX_MEMORY_REASON` is set, as the
   `insecure` exception of `transportPolicy`; the exception is warned about once
-  (`leyyo.outbox.memory.exception`).
+  (`leyyo.outbox.memory.exception`, with the reason).
+
+Since 2026-12-23 this is the rule prd.12 (not preferred is not forbidden: a reason), checked the
+same day against the three places a memory outbox is made: the start by `OutboxHost` (`open`), an
+outbox attached after the start and the memory `main` a write asks for (both checked where they are
+made, so a refused one is never kept). The reason is a text that is not empty, read and never
+judged; an empty option no longer hides the variable (before, `memory: { reason: '' }` was refused
+although `OUTBOX_MEMORY_REASON` was set). The `fix` leads with the one line that states a reason and
+names a stored outbox second. Under the isolate host the same one reason covers the isolate's risk
+too (section 5, "Tick-only on an isolate"). Not covered: a process that never opens the outboxes
+(no `OutboxHost`, no `outboxes.open`, `start` or `tick`) has no start to fail at, so a memory
+outbox written there is not checked; nothing relays it either, short of `runOnce`.
 
 `outboxes.get('main')` without an attached outbox makes a memory one, so an application can write
 to an outbox before it picks a store.
@@ -185,7 +196,14 @@ loop of the start, and a relay never started may be ticked by a CronJob.
   would send right after the commit, at the price of a claim per writing call).
 - A memory outbox on an isolate keeps its messages until a tick of the same isolate; an isolate
   the platform ends before that loses them, which is the memory outbox's stated limit (section 3),
-  only likelier there. Open to the user: whether it is refused under the isolate host.
+  only likelier there. Decided (the user, 2026-12-23, rule prd.12 "not preferred is not forbidden:
+  a reason"): it is not refused under the isolate host, it is allowed with a reason, like every
+  memory outbox outside `development` and `test` (section 3). No second option and no second
+  variable: the one reason (`memory: { reason }`, `OUTBOX_MEMORY_REASON`) covers the setup. Under
+  the isolate host the hint of `leyyo.outbox.memory-refused` and the line
+  `leyyo.outbox.memory.exception` name both risks (the pod that dies, the isolate ended before a
+  tick), both carry `isTickOnly`, and the `fix` leads with the one line and names a stored outbox
+  second. `development` and `test` need no reason there either (outbox-t113 to outbox-t116).
 
 Other work nobody awaited, checked the same day: the start of the relays after the activation
 (`OutboxHost.start`) and of an outbox attached after the start go through `backgroundWork.defer`
