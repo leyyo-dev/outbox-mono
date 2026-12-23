@@ -64,9 +64,12 @@ made, so a refused one is never kept). The reason is a text that is not empty, r
 judged; an empty option no longer hides the variable (before, `memory: { reason: '' }` was refused
 although `OUTBOX_MEMORY_REASON` was set). The `fix` leads with the one line that states a reason and
 names a stored outbox second. Under the isolate host the same one reason covers the isolate's risk
-too (section 5, "Tick-only on an isolate"). Not covered: a process that never opens the outboxes
-(no `OutboxHost`, no `outboxes.open`, `start` or `tick`) has no start to fail at, so a memory
-outbox written there is not checked; nothing relays it either, short of `runOnce`.
+too (section 5, "Tick-only on an isolate"). A process that never opens the outboxes
+(no `OutboxHost`, no `outboxes.open`, `start` or `tick`) has no start to fail at, so there the
+first write (`in`) or `runOnce` of a memory outbox checks it (the user, 2026-12-23): refused, the
+write fails and keeps nothing; allowed, the line is logged then. Each outbox is checked and logged
+once, whichever path comes first; a later write costs one lookup. A write before the config
+stage is not checked yet (the variable cannot be read there); the start or the next write is.
 
 `outboxes.get('main')` without an attached outbox makes a memory one, so an application can write
 to an outbox before it picks a store.

@@ -156,9 +156,16 @@ class OutboxImpl implements Outbox {
     readonly name: string,
     readonly store: OutboxStore,
     readonly options: OutboxAttachOptions,
-    readonly isMemory: boolean,
+    /**
+     * Given to a memory outbox only: checks it against the environment, once (design section 3).
+     */
+    private readonly _checkMemory?: (outbox: OutboxImpl) => void,
   ) {
     this.relay = new OutboxRelay(name, store, options);
+  }
+
+  get isMemory(): boolean {
+    return this._checkMemory !== undefined;
   }
 
   get storeName(): string {
@@ -166,11 +173,14 @@ class OutboxImpl implements Outbox {
   }
 
   in(tx?: OutboxTransaction): OutboxWriter {
+    // A process that never opens its outboxes has no start to fail at: the first write checks.
+    this._checkMemory?.(this);
     // A memory store wakes the relay itself when it keeps a message.
     return new OutboxWriterImpl(this.store, tx, this.isMemory ? undefined : this._wakeRelay);
   }
 
   runOnce(): Promise<number> {
+    this._checkMemory?.(this);
     return this.relay.runOnce();
   }
 
@@ -190,6 +200,11 @@ class OutboxesImpl implements Outboxes {
   /** Set by the first `open`: a memory outbox made since is checked when it is made. */
   private _isOpened = false;
   private readonly _opened = new WeakSet<OutboxImpl>();
+  /** The memory outboxes that passed the check: each is checked, and logged, once. */
+  private readonly _memoryChecked = new WeakSet<OutboxImpl>();
+  private readonly _ensureMemory = (outbox: OutboxImpl): void => {
+    this._checkMemory(outbox);
+  };
 
   get names(): readonly string[] {
     return [...this._outboxes.keys()];
@@ -340,7 +355,7 @@ class OutboxesImpl implements Outboxes {
         },
       );
     }
-    const outbox = new OutboxImpl(name, store, options, isMemory);
+    const outbox = new OutboxImpl(name, store, options, isMemory ? this._ensureMemory : undefined);
     if (this._isOpened && isMemory) {
       // Made after the stores opened (a memory `main` made by its first write): checked here, so a
       // refused one fails the write that made it, never keeps a message it would not send.
@@ -402,6 +417,9 @@ class OutboxesImpl implements Outboxes {
    * setup, named in the error and in the line of the log: an isolate ended before a tick.
    */
   private _checkMemory(outbox: OutboxImpl): void {
+    if (this._memoryChecked.has(outbox)) {
+      return;
+    }
     const environment = deployment.environment;
     const isTickOnly = OutboxRelay.isTickOnly;
     const risk = isTickOnly ? MEMORY_RISK_ON_ISOLATE : MEMORY_RISK;
@@ -415,6 +433,12 @@ class OutboxesImpl implements Outboxes {
           fix: `Attach a store: OutboxSql.create('${outbox.name}').configure({ sql: 'main' }).attach() of @leyyo/outbox-sql.`,
         },
       );
+      this._memoryChecked.add(outbox);
+      return;
+    }
+    if (!config.isLoaded) {
+      // A write before the config stage: the variable cannot be read yet, so the check waits for
+      // the start or for the first write after it.
       return;
     }
     // The option first, the variable second; an empty text of one never hides the other.
@@ -447,6 +471,7 @@ class OutboxesImpl implements Outboxes {
         hint: `The reason is taken as given and cannot be checked. ${risk}.`,
       },
     );
+    this._memoryChecked.add(outbox);
   }
 
   /** A non-critical check per outbox: `DOWN` while messages are parked. */

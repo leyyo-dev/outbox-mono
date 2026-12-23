@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.14 (2026-12-23)
+
+a memory outbox is checked at its first write too, so a process that never opens its outboxes is covered (prd.12)
+
 ## 2.0.13 (2026-12-23)
 
 a memory outbox on an isolate host runs by the one reason and names its risk; an empty reason option no longer hides OUTBOX_MEMORY_REASON (prd.12)

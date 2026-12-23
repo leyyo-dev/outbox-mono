@@ -196,4 +196,31 @@ describe('memory outbox, allowed with a reason', () => {
     assert.equal(onNode.params.isTickOnly, false);
     assert.doesNotMatch(String(onNode.params.hint), /isolate/);
   });
+
+  test('[outbox-t117] in a process that never opens its outboxes the first write of a memory outbox is checked: refused without a reason, logged once with one', async () => {
+    vi.stubEnv('DEPLOY_ENV', 'production');
+    const warnings = recordWarnings();
+    const early = outboxes.attachMemory('early');
+    // Before the config stage the variable cannot be read: nothing is decided yet.
+    early.in();
+    config.load({ sources: [testTool.source({})] });
+    assert.throws(() => early.in(), testMatch.error({ code: 'leyyo.outbox.memory-refused' }));
+    const bare = outboxes.attachMemory();
+    for (const use of [() => bare.in(), () => bare.runOnce()]) {
+      assert.throws(use, (e: unknown) => {
+        testMatch.error({ code: 'leyyo.outbox.memory-refused' })(e);
+        assert.equal(((e as DeveloperError).params as MemoryParams).isTickOnly, false);
+        return true;
+      });
+    }
+    assert.deepEqual(await bare.stats(), await outboxes.attachMemory('empty').stats());
+
+    const stated = outboxes.attachMemory('stated', { memory: { reason: 'one pod' } });
+    stated.in();
+    stated.in();
+    assert.equal(await stated.runOnce(), 0);
+    const logged = warnings.only('leyyo.outbox.memory.exception', 'over several writes');
+    assert.equal(logged.params.outbox, 'stated');
+    assert.equal(logged.params.reason, 'one pod');
+  });
 });

@@ -1,6 +1,6 @@
 {
   "name": "@leyyo/outbox",
-  "version": "2.0.13",
+  "version": "2.0.14",
   "description": "The outbox of the Leyyo platform: messages written in the transaction of the business data and sent after the commit by a relay, to a broker, a queue or a target of its own",
   "keywords": [
     "leyyo",
