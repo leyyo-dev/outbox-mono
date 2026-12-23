@@ -30,7 +30,10 @@ const ROUND = 'leyyo.outbox.relays';
  * open, or a missing table, fails the start before the process takes a call. On a platform without
  * a long-running process (an edge `scheduled` handler, a CronJob), the round `leyyo.outbox.relays`
  * of `scheduledRounds`, added at bootstrap and removed at shutdown, empties the outboxes at every
- * tick (`outboxes.tick(deadline)`); where the relay loops run, the tick sends nothing.
+ * tick (`outboxes.tick(deadline)`); where the relay loops run, the tick sends nothing. Under
+ * `isolateBackgroundWorkHost` of `@leyyo/core` (`outboxes.isTickOnly`) the started relays run no
+ * loop, wait and listener of their own, so that round is the only place a message is sent, awaited
+ * and within the deadline of its invocation; the drain waits for a running tick.
  */
 @Injectable()
 export class OutboxHost {

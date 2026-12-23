@@ -92,3 +92,25 @@ await outboxes.get().in(tx).publish('orders.pickup-reminder', { orderId }, { dea
 
 **What it does not bring.** The relay still sends a message whose deadline passed; the broker or
 the queue is the one that ends it, by its own rule (dead letters, `failed`).
+
+## An outbox on an edge host: the relay runs at the ticks only (2026-12-23)
+
+**Situation.** An order service runs on an edge platform: an isolate lives for a call and is frozen
+when the call ends. Its outbox relay was started like on Node.js: a loop nobody awaits. The first
+round was cut with the call that started it, its claimed messages held until their lease ended,
+and every later round ran inside some unrelated request, past the deadline of the cron invocation.
+
+**In NestJS.** No outbox in the framework; a hand-written relay is a `setInterval` or a `@Cron`
+of `@nestjs/schedule`, neither of which runs on an isolate. The team writes a second relay for the
+`scheduled` handler and keeps the two in step.
+
+**What Leyyo offers.** One relay for both hosts (entity-648). With
+`backgroundWork.use(isolateBackgroundWorkHost)` the started relays run no loop, wait or `LISTEN`;
+the round `leyyo.outbox.relays` of `scheduledRounds` empties each outbox at a tick, awaited, with
+no batch started after the deadline and the running one ended between two messages, its unsent
+claims given back. The drain waits for a running tick (outbox-t107 to outbox-t112). The service's
+code is the same on Node.js and on the edge.
+
+**What it does not bring.** A write is not sent right after its commit there: it waits for the next
+tick, so the delay is the period of the cron. A memory outbox holds its messages only as long as
+its isolate lives.

@@ -149,6 +149,51 @@ and stops them at drain, within a share of the actual drain budget. Store opens 
 activation that resolve after drain cannot start a relay. An explicit restart waits for the
 previous round to settle, and a subsequent stop cancels that queued restart.
 
+**Tick-only on an isolate** (entity-648, decided 2026-12-23; the sibling of the loops of
+leyyo/entity-mono). Under `isolateBackgroundWorkHost` of `@leyyo/core` (an edge or function host,
+where nothing may run between two calls) a started relay runs only through `tick`, driven by the
+round `leyyo.outbox.relays` of `scheduledRounds`. Before, its loop was started unawaited and its
+wait was a `backgroundWork.retryLater`, due at the next `runDue`: a round ran inside whatever call
+came next, outside the deadline of a scheduled invocation, and the first round was frozen with the
+call that started the relay, its claims left to their lease. `outboxes.isTickOnly` says so (the
+host of `backgroundWork` is the isolate host, asked at `start`). On Node.js nothing changed: the
+loop of the start, and a relay never started may be ticked by a CronJob.
+
+- `relay.start()` then starts no loop, plans no wait and does not call `OutboxStore.listen`. It
+  still tells `started` (once) and `stop` tells `stopped`: the hooks say that the outbox is
+  attached to the lifecycle, not that a loop runs.
+- `tick(deadline)` is the one place a message goes: awaited, no batch started after the deadline,
+  the running batch ended between two messages when it comes (the rest given back), as since
+  queue-290. The guard "a started relay sends nothing at a tick" only looks at a running loop.
+- `stop()` ends a running tick between two messages (the unsent claims are given back, like a
+  round of the loop) and waits for it within its budget. A tick ended so answers the messages of
+  the batches it finished; a failure of the tick itself (an unavailable target) still goes to the
+  tick's caller, never to the stop.
+- Decided by proposal (2026-12-23): no second tick joins a running tick of the same outbox; it
+  answers 0, on every host. Before, two ticks of one relay ran side by side and only the claims
+  kept them apart. Two invocations of one isolate that overlap would double the claims' round
+  trips for nothing, and the stop has one tick to wait for.
+- Decided by proposal (2026-12-23): no listener on an isolate. The `LISTEN` of the SQL store
+  (outbox-64) holds a connection of the pool, defers its first attempt and retries on
+  `backgroundWork`; its only effect is to end the wait of a loop, and there is none. So
+  `OutboxSqlStore.listen` is not called, and a write is sent at the next tick.
+- Decided by proposal (2026-12-23): a wake starts nothing on an isolate. The wake of a commit
+  (`afterCommit` of the writer, the memory store's own) only ends the wait of the loop; without a
+  loop it is a flag nobody reads, never unawaited work. The message goes at the next tick, so the
+  delay of a message on an edge host is the period of the platform cron. Open to the user: whether
+  a write on an isolate should hand one round to `backgroundWork.defer` (the call's `waitUntil`
+  would send right after the commit, at the price of a claim per writing call).
+- A memory outbox on an isolate keeps its messages until a tick of the same isolate; an isolate
+  the platform ends before that loses them, which is the memory outbox's stated limit (section 3),
+  only likelier there. Open to the user: whether it is refused under the isolate host.
+
+Other work nobody awaited, checked the same day: the start of the relays after the activation
+(`OutboxHost.start`) and of an outbox attached after the start go through `backgroundWork.defer`
+already; the first `LISTEN` attempt is deferred and its retries are `retryLater` (not reached on
+an isolate now); `stop` of `$testReset` is for tests only. The relay has no lease renewal (a round
+stops starting sends when its lease budget is spent) and no cleanup of delivered rows (a sent row
+is deleted in its round, awaited); a writer's notify is part of its transaction.
+
 ## 6. Stores
 
 `OutboxStore` is the contract (claim, delete, release, fail, stats, the schema step);

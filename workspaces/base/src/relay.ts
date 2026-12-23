@@ -4,6 +4,7 @@ import {
   backgroundWork,
   BaseError,
   DeveloperError,
+  isolateBackgroundWorkHost,
   logger,
   ServiceUnavailableError,
   settings,
@@ -41,6 +42,9 @@ const PASSING_CLIENT_STATUSES: ReadonlySet<number> = new Set([408, 409, 423, 425
 
 const log = logger.named('leyyo.outbox.OutboxRelay');
 
+/** Takes the outcome of a tick the stop only waits for. */
+const ignore = (): void => undefined;
+
 /**
  * Moves the committed messages of one outbox to their targets (design section 5): claims a batch,
  * sends each message in a context of the correlation id that wrote it, deletes it once sent.
@@ -54,6 +58,9 @@ const log = logger.named('leyyo.outbox.OutboxRelay');
  * - A round attempts to delete a sent message even during shutdown. A message claimed but not
  *   sent is given back on a stop. A replacement claim can outlive a late send or delete.
  * - Delivery is at least once.
+ * - Under `isolateBackgroundWorkHost` of `@leyyo/core` (an edge or function host, where nothing may
+ *   run between two calls) a started relay has no loop, no wait and no listener of its store: its
+ *   messages go only at `tick`, awaited by the platform cron that called it.
  * @internal
  */
 export class OutboxRelay {
@@ -64,8 +71,12 @@ export class OutboxRelay {
   private _wake: (() => void) | undefined;
   /** A wake that came while no wait ran (during a round): the next wait is skipped. */
   private _isWoken = false;
-  /** When the loop started (`start`), for the `stopped` hook. */
+  /** When the relay started (`start`), for the `stopped` hook. */
   private _startedAtMs: number | undefined;
+  /** The running tick, so `stop` waits for it and no second tick joins it. */
+  private _ticking: Promise<number> | undefined;
+  /** Ends the running tick between two messages (`stop`). */
+  private _tickAbort: AbortController | undefined;
 
   constructor(
     private readonly _outbox: string,
@@ -73,7 +84,16 @@ export class OutboxRelay {
     private readonly _options: OutboxRelayOptions,
   ) {}
 
-  /** Whether the relay runs its own loop (`start`). */
+  /**
+   * Whether the relays run only through `tick`: the host of `backgroundWork` is
+   * `isolateBackgroundWorkHost` (an edge or function host, where nothing may run between two
+   * calls). A relay asks it at `start` and then runs no loop and plans no wait of its own.
+   */
+  static get isTickOnly(): boolean {
+    return backgroundWork.host === isolateBackgroundWorkHost;
+  }
+
+  /** Whether the relay runs its own loop (`start` on Node.js). */
   get isRunning(): boolean {
     return this._running !== undefined;
   }
@@ -152,17 +172,45 @@ export class OutboxRelay {
   }
 
   /**
-   * Runs batches until one sends fewer than the batch size, without a loop of its own; for a
-   * platform cron. No send starts after `deadline`. An active send can finish and be acknowledged.
+   * Runs batches until one sends fewer than the batch size, without a loop of its own, and
+   * resolves when it is done; for a platform cron. No batch starts after `deadline` and the one
+   * running ends between two messages when it comes (the unsent claims are given back); an active
+   * send can finish and be acknowledged. Nothing while the relay runs its own loop (`start` on
+   * Node.js) or another tick runs; under `isolateBackgroundWorkHost` a started relay has no loop
+   * and sends here. A `stop` ends it between two messages; it then answers the messages of the
+   * batches it finished.
    */
   async tick(deadline?: Date): Promise<number> {
-    if (this._running !== undefined) {
+    if (this._running !== undefined || this._ticking !== undefined) {
       return 0;
     }
+    const controller = new AbortController();
+    const ticking = this._tick(controller.signal, deadline?.getTime());
+    this._tickAbort = controller;
+    this._ticking = ticking;
+    try {
+      return await ticking;
+    } finally {
+      this._ticking = undefined;
+      this._tickAbort = undefined;
+    }
+  }
+
+  /** The batches of one tick, until one is short, the deadline came or `stop` ended it. */
+  private async _tick(signal: AbortSignal, deadlineMs: number | undefined): Promise<number> {
     let sent = 0;
-    const deadlineMs = deadline?.getTime();
-    while (deadlineMs === undefined || Date.now() < deadlineMs) {
-      const round = await this._runRound(undefined, deadlineMs);
+    while (!signal.aborted && (deadlineMs === undefined || Date.now() < deadlineMs)) {
+      let round: { sent: number; isCut: boolean };
+      try {
+        round = await this._runRound(signal, deadlineMs);
+      } catch (e) {
+        if (e === signal.reason) {
+          // `stop`: the round gave its unsent claims back.
+          break;
+        }
+        // A failure of the round itself goes to the caller, also beside a stop.
+        throw e;
+      }
       sent += round.sent;
       // A round cut by its lease with progress made goes on; one that sent nothing ends the tick.
       if (round.sent < this._batchSize() && !(round.isCut && round.sent > 0)) {
@@ -172,7 +220,11 @@ export class OutboxRelay {
     return sent;
   }
 
-  /** Runs rounds until `stop`; a failed round is logged and tried again after the interval. */
+  /**
+   * Runs rounds until `stop`; a failed round is logged and tried again after the interval. Under
+   * `isolateBackgroundWorkHost` (`OutboxRelay.isTickOnly`) it starts no loop, no wait and no
+   * listener of the store, none of which anyone would await there: the messages go at `tick`.
+   */
   start(): void {
     if (this._running !== undefined) {
       this._restartRequested = this._isStopping;
@@ -180,6 +232,13 @@ export class OutboxRelay {
     }
     this._restartRequested = false;
     this._isStopping = false;
+    if (OutboxRelay.isTickOnly) {
+      if (this._startedAtMs === undefined) {
+        this._startedAtMs = Date.now();
+        this._emitStarted();
+      }
+      return;
+    }
     const controller = new AbortController();
     this._roundAbort = controller;
     this._startedAtMs = Date.now();
@@ -207,22 +266,26 @@ export class OutboxRelay {
   }
 
   /**
-   * Stops starting sends at the next message boundary and wakes an idle loop. The active send
-   * may settle within `timeoutMs`; claims that cannot be released end with their lease.
+   * Stops starting sends at the next message boundary and wakes an idle loop; a running tick ends
+   * the same way and is waited for. The active send may settle within `timeoutMs`; claims that
+   * cannot be released end with their lease.
    */
   async stop(timeoutMs?: number): Promise<void> {
     this._restartRequested = false;
     this._isStopping = true;
-    this._roundAbort?.abort(
-      new ServiceUnavailableError('The outbox relay is stopping', { outbox: this._outbox }),
-    );
+    const reason = new ServiceUnavailableError('The outbox relay is stopping', {
+      outbox: this._outbox,
+    });
+    this._roundAbort?.abort(reason);
+    this._tickAbort?.abort(reason);
     this.wake();
-    const running = this._running;
-    if (running === undefined) {
-      return;
-    }
+    // The failure of a tick goes to its caller, never to the stop.
+    const running = this._running ?? this._ticking?.then(ignore, ignore);
     if (this._startedAtMs !== undefined) {
       this._emitStopped();
+    }
+    if (running === undefined) {
+      return;
     }
     if (timeoutMs !== undefined && (await timeLimits.outlasts(running, timeoutMs))) {
       log.warn('an outbox round did not stop in time', { outbox: this._outbox, timeoutMs });
@@ -245,7 +308,11 @@ export class OutboxRelay {
     }
   }
 
-  /** Ends the wait between two rounds at once, so a message written now goes without delay. */
+  /**
+   * Ends the wait between two rounds at once, so a message written now goes without delay. Without
+   * a loop (a relay never started, or started under `isolateBackgroundWorkHost`) it starts nothing:
+   * the message goes at the next `tick`.
+   */
   wake(): void {
     if (this._wake === undefined) {
       this._isWoken = true;

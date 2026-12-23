@@ -44,8 +44,11 @@ export interface Outbox {
   /** Sends one batch of the due messages by hand; answers how many it sent. */
   runOnce(): Promise<number>;
   /**
-   * Sends batches until one is not full, for a platform cron; nothing while the relay loop runs.
-   * No send starts after `deadline`; a send already in progress can finish and be acknowledged.
+   * Sends batches until one is not full, for a platform cron, and resolves when it is done; nothing
+   * while the relay loop runs (started on Node.js) or another tick of this outbox runs. Under
+   * `isolateBackgroundWorkHost` (`outboxes.isTickOnly`) the relay has no loop, so this is the only
+   * place its messages go. No batch starts after `deadline` and the one running ends between two
+   * messages when it comes; a send already in progress can finish and be acknowledged.
    */
   tick(deadline?: Date): Promise<number>;
   /** How many messages wait. */
@@ -67,6 +70,13 @@ export interface Outboxes {
   /** The names of the outboxes. */
   readonly names: readonly string[];
   /**
+   * Whether the relays run only through `tick`: the host of `backgroundWork` is
+   * `isolateBackgroundWorkHost` of `@leyyo/core` (an edge or function host, where nothing may run
+   * between two calls). A relay asks it at its start and then runs no loop, plans no wait and
+   * listens to no push of its store; the round `leyyo.outbox.relays` sends its messages.
+   */
+  readonly isTickOnly: boolean;
+  /**
    * Adds an outbox on a store; the setups of the store packages call it
    * (`OutboxSql.create(name).configure({ sql }).attach()`). Started at once when the outboxes run.
    * @throws {DeveloperError} `leyyo.outbox.name-taken` for a name attached before;
@@ -84,20 +94,26 @@ export interface Outboxes {
   open(): Promise<void>;
   /**
    * Opens the stores not opened yet (`open`) and starts the relays. `OutboxHost` calls it once the
-   * start of the application succeeded.
+   * start of the application succeeded. Under `isolateBackgroundWorkHost` (`isTickOnly`) a started
+   * relay runs no loop: its messages go at `tick`.
    * @throws {DeveloperError} `leyyo.outbox.memory-refused` for a memory outbox outside
    * `development` and `test` without a reason.
    */
   start(): Promise<void>;
-  /** Stops the relays, each within `timeoutMs`. `OutboxHost` calls it at drain. */
+  /**
+   * Stops the relays and waits for their running rounds and ticks, each within `timeoutMs`.
+   * `OutboxHost` calls it at drain.
+   */
   stop(timeoutMs?: number): Promise<void>;
   /**
    * Empties every outbox once, for a tick of a platform cron (an edge `scheduled` handler, a
    * CronJob), without a loop of its own: opens the stores not opened yet, then runs `tick(deadline)`
    * of each outbox in the order they were attached, each after the one before, and answers how many
-   * messages were sent. An outbox whose relay loop runs sends nothing here; none is ticked once
-   * `deadline` passed. A failed outbox is logged and the others still run; it never rejects. The
-   * round `leyyo.outbox.relays` of `scheduledRounds` (added by `OutboxHost` at bootstrap) calls it.
+   * messages were sent. An outbox whose relay loop runs (started on Node.js) sends nothing here;
+   * under `isolateBackgroundWorkHost` no relay has a loop and every outbox is emptied here. None is
+   * ticked once `deadline` passed. A failed outbox is logged and the others still run; it never
+   * rejects. The round `leyyo.outbox.relays` of `scheduledRounds` (added by `OutboxHost` at
+   * bootstrap) calls it.
    */
   tick(deadline?: Date): Promise<number>;
   /**
@@ -168,6 +184,10 @@ class OutboxesImpl implements Outboxes {
 
   get names(): readonly string[] {
     return [...this._outboxes.keys()];
+  }
+
+  get isTickOnly(): boolean {
+    return OutboxRelay.isTickOnly;
   }
 
   get(name = OUTBOX_DEFAULT_NAME): Outbox {

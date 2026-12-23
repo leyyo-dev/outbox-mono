@@ -139,6 +139,37 @@ OutboxSql.create('billing').configure({ sql: 'billing', batchSize: 50, maxAttemp
   bootstrap: every tick runs `outboxes.tick(deadline)`, which empties each outbox in turn and
   starts no send after the deadline; where the relay loops run, the tick sends nothing
   (outbox-t96).
+- Under `isolateBackgroundWorkHost` of `@leyyo/core` (`backgroundWork.use(isolateBackgroundWorkHost)`
+  on an edge or function host; `outboxes.isTickOnly`) the relays are tick-only: started, a relay
+  runs no loop, plans no wait and holds no `LISTEN`, since nothing there outlives the call that
+  started it. Its messages go at the ticks, awaited by the `scheduled` handler and within its
+  deadline: no batch starts after it and the running one ends between two messages. A write is
+  sent at the next tick, so the delay is the period of the cron. The drain (`outboxes.stop`) ends a
+  running tick between two messages and waits for it; a second tick of an outbox beside a running
+  one sends nothing (outbox-t107 to outbox-t112). On Node.js nothing differs.
+
+  ```ts
+  backgroundWork.use(isolateBackgroundWorkHost);
+
+  export default {
+    async scheduled(
+      controller: ScheduledController,
+      env: Record<string, string>,
+      ctx: ExecutionContext,
+    ) {
+      if (!config.isLoaded) {
+        config.load({ env });
+      }
+      await lifecycle.startOnce();
+      // Runs the round leyyo.outbox.relays, awaited; 25 s is this worker's own budget for a tick.
+      await scheduledRounds.run({
+        at: new Date(controller.scheduledTime),
+        deadline: new Date(Date.now() + 25_000),
+        waitUntil: ctx.waitUntil.bind(ctx),
+      });
+    },
+  };
+  ```
 
 ## The memory outbox
 

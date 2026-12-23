@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.12 (2026-12-23)
+
+the relay runs at the ticks only on an isolate host; a second tick never joins a running one (entity-648)
+
 ## 2.0.11 (2026-12-23)
 
 outbox: publish and enqueue take a deadline, kept as a point in time and handed on by the relay (server-441)
