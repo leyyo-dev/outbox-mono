@@ -17,6 +17,7 @@ import { sqls, type SqlBase, type SqlResult } from '@leyyo/sql';
 import { SqlPostgres, SqlPostgresConfig } from '@leyyo/sql-postgres';
 import { SqlSqlite } from '@leyyo/sql-sqlite';
 import { OutboxSqlStore } from '../src/sql-store.ts';
+import { vitestKit } from '@leyyo/test/vitest';
 
 beforeEach(() => {
   if (!config.isLoaded) {
@@ -224,6 +225,11 @@ const POSTGRES =
   testTool.envOf('SQL_POSTGRES')['host'] !== undefined && 'listen' in SqlPostgres.prototype;
 
 describe.skipIf(!POSTGRES)('outbox relays woken on PostgreSQL', () => {
+  vitestKit.useRealRun({
+    package: '@leyyo/outbox-sql',
+    target: 'PostgreSQL 16 (postgres:16-alpine)',
+    kind: 'container',
+  });
   const TABLE = `outbox_l${String(process.pid)}`;
 
   test('[outbox-t88] a commit on one pod wakes the relay of another before its interval', async () => {

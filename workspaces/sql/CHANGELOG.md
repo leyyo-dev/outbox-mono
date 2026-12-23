@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.9 (2026-12-23)
+
+tests: suites against real servers record their run with vitestKit.useRealRun (site-33)
+
 ## 0.1.8 (2026-12-18)
 
 outbox-sql: SKIP LOCKED claims on PostgreSQL and MySQL (outbox-3), Spanner by commit timestamp (queue-289)
