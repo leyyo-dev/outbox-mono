@@ -191,12 +191,12 @@ loop of the start, and a relay never started may be ticked by a CronJob.
   (outbox-64) holds a connection of the pool, defers its first attempt and retries on
   `backgroundWork`; its only effect is to end the wait of a loop, and there is none. So
   `OutboxSqlStore.listen` is not called, and a write is sent at the next tick.
-- Decided by proposal (2026-12-23): a wake starts nothing on an isolate. The wake of a commit
+- Decided (the user, 2026-12-23): a wake starts nothing on an isolate. The wake of a commit
   (`afterCommit` of the writer, the memory store's own) only ends the wait of the loop; without a
   loop it is a flag nobody reads, never unawaited work. The message goes at the next tick, so the
-  delay of a message on an edge host is the period of the platform cron. Open to the user: whether
-  a write on an isolate should hand one round to `backgroundWork.defer` (the call's `waitUntil`
-  would send right after the commit, at the price of a claim per writing call).
+  delay of a message on an edge host is the period of the platform cron. A write does not hand
+  a round to `backgroundWork.defer` (the call's `waitUntil` would send right after the commit, at
+  the price of a claim per writing call): the user chose the next tick.
 - A memory outbox on an isolate keeps its messages until a tick of the same isolate; an isolate
   the platform ends before that loses them, which is the memory outbox's stated limit (section 3),
   only likelier there. Decided (the user, 2026-12-23, rule prd.12 "not preferred is not forbidden:
