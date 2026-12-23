@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.15 (2026-12-24)
+
+a store attached after the start is opened as it is attached (record-39)
+
 ## 2.0.14 (2026-12-23)
 
 a memory outbox is checked at its first write too, so a process that never opens its outboxes is covered (prd.12)

@@ -365,9 +365,13 @@ class OutboxesImpl implements Outboxes {
     this._registerHealth(outbox);
     if (this._isStarted) {
       const generation = this._generation;
-      // Attached after the start: opened and started now.
+      // Attached after the start: opened and started now, with the checks of the start (its table
+      // made where the schema on start says so, record-39).
       backgroundWork.defer(
-        this._open(outbox, false, true)
+        Promise.resolve()
+          .then(() =>
+            this._open(outbox, schemaSteps.isOnStart(config.get(OutboxSchemaConfig).onStart), true),
+          )
           .then(() => {
             if (generation === this._generation) {
               outbox.relay.start();

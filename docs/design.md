@@ -215,6 +215,22 @@ an isolate now); `stop` of `$testReset` is for tests only. The relay has no leas
 stops starting sends when its lease budget is spent) and no cleanup of delivered rows (a sent row
 is deleted in its round, awaited); a writer's notify is part of its transaction.
 
+An outbox attached after the host's hooks (record-39, checked 2026-12-23): the host has no list
+taken once, so nothing is left unopened. `OutboxHost.open` (`verify`) opens what is attached by
+then, `OutboxHost.start` (`serve`) what was attached since, in the order of the attaches, and a
+store that cannot open fails the start in both; an outbox attached while the application runs is
+opened and its relay started as it is attached (`_add` of `outboxes`), its failure logged as an
+error (`an outbox attached after the start could not start`) and never thrown into the caller of
+`attach()`, and the next tick or start tries again. One difference from the start was closed the
+same day: such an outbox now gets its table where the schema on start says so
+(`OUTBOX_SCHEMA_ON_START` / `SCHEMA_ON_START`, on in `development` and `test`); before, it was
+only checked and reported `leyyo.outbox.missing-table` in a development run that had made the
+table of every outbox attached earlier. The memory check (prd.12) runs where a late memory outbox
+is made, and the health check is registered at the attach, early or late. The stores keep no
+connection of their own: the SQL and the document store ask their pool at every use
+(`sqls.get`, `documents.get`), so an outbox attached before its source uses the connection the
+source's host opened (outbox-t118 to outbox-t120).
+
 ## 6. Stores
 
 `OutboxStore` is the contract (claim, delete, release, fail, stats, the schema step);
