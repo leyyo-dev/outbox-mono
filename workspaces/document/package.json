@@ -1,6 +1,6 @@
 {
   "name": "@leyyo/outbox-document",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "The outbox of the Leyyo platform on a document store of @leyyo/document: MongoDB, Couchbase, Cosmos DB, DynamoDB, Firestore, written in the caller's transaction",
   "keywords": [
     "leyyo",
@@ -59,12 +59,12 @@
   },
   "peerDependencies": {
     "@leyyo/core": "^2.0.168",
-    "@leyyo/document": "^2.0.36",
+    "@leyyo/document": "^2.0.50",
     "@leyyo/outbox": "^2.0.0"
   },
   "devDependencies": {
     "@leyyo/core": "^2.0.168",
-    "@leyyo/document": "^2.0.36",
+    "@leyyo/document": "^2.0.50",
     "@leyyo/outbox": "*",
     "@leyyo/outbox-testing": "*",
     "@leyyo/test": "^2.0.36"

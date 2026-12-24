@@ -1,8 +1,8 @@
-import { afterEach, beforeEach, describe, test } from 'vitest';
+import { afterEach, beforeEach, describe, test, vi } from 'vitest';
 import { strict as assert } from 'node:assert';
 import { testMatch, testTool } from '@leyyo/core/testing';
 import { config, connections, DeveloperError, testResets } from '@leyyo/core';
-import { type DocumentCapabilities, documents } from '@leyyo/document';
+import { type DocumentCapabilities, type DocumentCollection, documents } from '@leyyo/document';
 import { DocumentMemory, DocumentMemorySetup } from '@leyyo/document/testing';
 import { outboxes, outboxTargets, type OutboxDraft, type OutboxMessage } from '@leyyo/outbox';
 import { OUTBOX_DOCUMENT_COLLECTION, OutboxDocument } from '@leyyo/outbox-document';
@@ -66,6 +66,23 @@ const draft = (id: string, orderKey?: string): OutboxDraft => ({
 });
 
 describe('outbox on a document store', () => {
+  test('[outbox-t121] the schema step asks for its two indexes together, so a store that waits for each new index waits once', async () => {
+    const db = await database();
+    OutboxDocument.create('orders').configure({ document: 'main' }).attach();
+    const asked: string[][] = [];
+    const kind = Object.getPrototypeOf(db.collection('outbox')) as DocumentCollection;
+    const ensure = vi.spyOn(kind, 'ensureIndexes').mockImplementation((indexes) => {
+      asked.push(indexes.map((i) => i.name));
+      return Promise.resolve();
+    });
+    try {
+      await outboxes.applySchema();
+    } finally {
+      ensure.mockRestore();
+    }
+    assert.deepEqual(asked, [['ix_leyyo_outbox_due', 'ix_leyyo_outbox_order_key']]);
+  });
+
   test('[outbox-t75] a message goes with a committed transaction, never with a rolled-back one', async () => {
     const db = await database();
     const sent = recordingTarget();

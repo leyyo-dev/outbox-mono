@@ -181,14 +181,11 @@ export class OutboxDocumentStore implements OutboxStore {
     const collection = this._collection();
     const c = this._name;
     await collection.ensureCollection();
-    await collection.ensureIndex({
-      name: `ix_${c}_due`,
-      fields: ['outbox', 'service', 'dueAt', 'seq'],
-    });
-    await collection.ensureIndex({
-      name: `ix_${c}_order_key`,
-      fields: ['outbox', 'service', 'orderKey', 'seq'],
-    });
+    // Together where the store takes that (DynamoDB waits for each new index to settle).
+    await collection.ensureIndexes([
+      { name: `ix_${c}_due`, fields: ['outbox', 'service', 'dueAt', 'seq'] },
+      { name: `ix_${c}_order_key`, fields: ['outbox', 'service', 'orderKey', 'seq'] },
+    ]);
   }
 
   /**
