@@ -1,7 +1,15 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, test, vi } from 'vitest';
 import { strict as assert } from 'node:assert';
 import { testMatch, testTool } from '@leyyo/core/testing';
-import { config, connections, systemInfo, testResets } from '@leyyo/core';
+import {
+  backgroundWork,
+  config,
+  connections,
+  isolateBackgroundWorkHost,
+  nodeBackgroundWorkHost,
+  systemInfo,
+  testResets,
+} from '@leyyo/core';
 import {
   outboxes,
   outboxTargets,
@@ -253,6 +261,57 @@ describe('outbox on real servers', () => {
       ]);
       const [claimed] = await nameless.claim('relay', 10, 60_000);
       testMatch.like(claimed, { id: 'nameless-1', payload: 'x'.repeat(5000) });
+    },
+  );
+});
+
+describe('a relay on an isolate, on real servers', () => {
+  test.skipIf(!POSTGRES && !MYSQL)(
+    '[outbox-t122] nothing is sent between the ticks; a tick sends what is committed, in the order of its key, once although two run',
+    async () => {
+      const db = POSTGRES
+        ? SqlPostgres.create('main').configure(config.get(SqlPostgresConfig)).attach()
+        : SqlMysql.create('main').configure(config.get(SqlMysqlConfig)).attach();
+      await db.connect();
+      const sent: string[] = [];
+      outboxTargets.define('fake', {
+        send: (message) => {
+          sent.push(message.destination);
+          return Promise.resolve();
+        },
+      });
+      const settings = { sql: 'main', table: TABLE, batchSize: 3, intervalMs: 1 };
+      OutboxSql.create('orders').configure(settings).attach();
+      await outboxes.applySchema();
+      const outbox = outboxes.get('orders');
+      backgroundWork.use(isolateBackgroundWorkHost);
+      try {
+        await outboxes.start();
+        await db.transaction(async (tx) => {
+          for (let index = 0; index < 8; index++) {
+            await outbox.in(tx).send('fake', `m${String(index)}`, index, { orderKey: 'order-1' });
+          }
+        });
+        // An hour later on the clock of the background work: a loop would have sent by now.
+        await backgroundWork.runDue(new Date(Date.now() + 3_600_000));
+        await backgroundWork.settle();
+        assert.deepEqual(sent, []);
+        assert.equal((await outbox.stats()).backlog, 8);
+        const deadline = new Date(Date.now() + 30_000);
+        const ticks = await Promise.all([outbox.tick(deadline), outbox.tick(deadline)]);
+        assert.deepEqual(
+          ticks.sort((a, b) => a - b),
+          [0, 8],
+        );
+        assert.deepEqual(
+          sent,
+          Array.from({ length: 8 }, (_, index) => `m${String(index)}`),
+        );
+        assert.equal((await outbox.stats()).backlog, 0);
+      } finally {
+        await outboxes.stop(0);
+        backgroundWork.use(nodeBackgroundWorkHost);
+      }
     },
   );
 });

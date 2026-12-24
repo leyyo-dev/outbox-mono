@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.10 (2026-12-24)
+
+tests: the tick-only relay on PostgreSQL and MySQL (outbox-t122)
+
 ## 0.1.9 (2026-12-23)
 
 tests: suites against real servers record their run with vitestKit.useRealRun (site-33)
