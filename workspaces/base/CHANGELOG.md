@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.16 (2026-12-25)
+
+outbox: claims, parked events and handlers hold on failures
+
 ## 2.0.15 (2026-12-24)
 
 a store attached after the start is opened as it is attached (record-39)

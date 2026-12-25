@@ -25,7 +25,7 @@ export interface OutboxMessage {
 
 /**
  * Sends the messages of one kind. A send that resolves deletes the message; one that throws
- * `ServiceUnavailableError` (503) stops the relay's round and the message waits uncounted; any
+ * `ServiceUnavailableError` (503) lets the messages of its target and connection wait uncounted; any
  * other error counts a failed try.
  */
 export interface OutboxTarget {

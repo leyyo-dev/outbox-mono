@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2 (2026-12-25)
+
+outbox: claims, parked events and handlers hold on failures
+
 ## 0.1.1 (2026-12-24)
 
 outbox-document: the two indexes are asked for together (outbox-t121)

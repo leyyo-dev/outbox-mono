@@ -26,18 +26,46 @@ export interface OutboxDraft {
   readonly correlationId: string | undefined;
 }
 
+/** What a claim took, oldest first. */
+export interface OutboxClaim extends ReadonlyArray<OutboxRow> {
+  /**
+   * Whether the claim ended before it saw every due message: a tick goes on then, also when it
+   * claimed none. A store that always looks at all of them leaves it out (a plain array).
+   */
+  readonly hasMore?: boolean;
+  /**
+   * When the first message was taken (epoch milliseconds), its lease with it, for a claim that may
+   * look for long before: the relay counts the lease from there, else from the call of `claim`.
+   */
+  readonly claimedAtMs?: number | undefined;
+}
+
 /** A message a relay claimed: the draft and its failures so far. */
 export interface OutboxRow extends OutboxDraft {
   /** The failures before this try. */
   readonly attempts: number;
 }
 
+/** Which parked messages `unpark` makes due again; a filter left out leaves none out. */
+export interface OutboxUnparkFilter {
+  /** Only the messages of these ids (the `id` of the log and of the `parked` hook). */
+  readonly ids?: readonly string[];
+  /** Only the messages of this target (`broker`, `queue`, `http`, ...). */
+  readonly target?: string;
+}
+
 /** How many messages wait in an outbox. */
 export interface OutboxStats {
   /** Messages not parked: due, waiting for a retry or claimed. */
   readonly backlog: number;
-  /** Messages parked after their last try; an operator sends them again. */
+  /** Messages parked after their last try; an operator sends them again (`Outbox.unpark`). */
   readonly parked: number;
+}
+
+/** Where a message goes: its target and the connection of it. */
+export interface OutboxRoute {
+  readonly target: string;
+  readonly connection: string;
 }
 
 /**
@@ -82,8 +110,23 @@ export interface OutboxStore {
    * parked, past their retry time, not held by a lease that runs, and every older unsent message of
    * their order key claimed in the same call (outbox-89). So a claim may take every due message of
    * a key, in order, and a waiting, claimed or parked message holds the later ones of its key.
+   *
+   * The messages of a `closed` route are left out and hold the later ones of their key too. The
+   * store leaves them out before it counts to `limit` (in its query), so a long backlog of a target
+   * that is down never hides what is behind it (outbox-t133). The relay puts off the messages of a
+   * store that does not know `closed`, one by one.
+   *
+   * `untilMs` (epoch milliseconds) is given by a tick: a store that reads a bounded number of
+   * messages a claim may go on until then while it has found none to claim. The lease is what the
+   * relay has for the claim and the sends together, so a claim that reads long ends well before it.
    */
-  claim(owner: string, limit: number, leaseMs: number): Promise<readonly OutboxRow[]>;
+  claim(
+    owner: string,
+    limit: number,
+    leaseMs: number,
+    closed?: readonly OutboxRoute[],
+    untilMs?: number,
+  ): Promise<OutboxClaim>;
   /** Deletes a sent message while `owner` holds it; `false` when it no longer does. */
   delete(id: string, owner: string): Promise<boolean>;
   /** Gives a claim back, so any relay takes the message next round. */
@@ -97,6 +140,11 @@ export interface OutboxStore {
     owner: string,
     failure: { readonly attempts: number; readonly name: string; readonly retryAfterMs?: number },
   ): Promise<void>;
+  /**
+   * Makes parked messages due again, with no failure counted, and answers how many; those of this
+   * outbox (and application) only. A store that cannot leaves it out.
+   */
+  unpark?(filter: OutboxUnparkFilter): Promise<number>;
   /** How many messages wait. */
   stats(): Promise<OutboxStats>;
 }

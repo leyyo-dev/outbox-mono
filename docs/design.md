@@ -132,11 +132,31 @@ One engine, from the relays of queue and entity:
   message; Spanner has no lock to skip. On MySQL the check of a key's older rows reads the index of
   the order: on the primary key it walked every deleted row not purged yet (a claim with 50 keys
   went from about 30 to 7 ms with one relay, 2026-12-18).
-- An unavailable target (`ServiceUnavailableError`, 503) stops the round and gives the claim back;
-  nothing is counted. Any other failure counts an attempt and waits (`retryMs`, doubled up to
+- An unavailable target (`ServiceUnavailableError`, 503) holds the messages of its target and
+  connection, uncounted; the others of the batch go (2026-12-24, outbox-t124; before, the round
+  stopped, and a partner that was down held every newer message). After a full batch the
+  relay leaves the target alone for a time that doubles up to a minute, a tick until it ends, and
+  the claims leave it out in their query (`closed` of `OutboxStore.claim`, 2026-12-25, outbox-t131,
+  outbox-t133), so one try costs one batch however long the backlog is; putting its messages off
+  one by one, until one shared moment, never got past 20 000 of them. The messages behind one left
+  out, of its order key, wait. A store that ignores `closed` gets its messages put off (outbox-t132).
+  Firestore answers the condition only by a scan: past its scan limit the document store passes the
+  closed targets itself, 4 pages a claim (outbox-t134). Its query leaves out 10 closed targets at
+  most (DynamoDB: 300 operators, 4 KB; outbox-t136), the place of a claim is kept in the collection
+  for processes that live one tick (outbox-t137), and a store that sorts only by a scan is read in
+  samples past its scan limit (outbox-t139). The lease counts from the first message taken
+  and the claim stops within a quarter of it; without a message it stops at half of the time and keeps
+  its place (outbox-t140, outbox-t143), and says with
+  `hasMore` that it did not reach the end: the tick claims again then (outbox-t141). A SQL claim binds 4 parameters a closed target, 400 at
+  most (outbox-t135). `unpark` of the store makes parked messages due again.
+  The document store's claim reads on where the last one ended when blocked messages filled its
+  pages (outbox-t127). Any other failure counts an attempt and waits (`retryMs`, doubled up to
   5 minutes through `retryTool`); after `maxAttempts` the message is parked and logged as an error.
   A `DeveloperError` parks it at the first failure, since a retry would not fix it (the user,
-  2026-12-07). So does an error with a client status (4xx) other than 408, 409, 423, 425 and 429
+  2026-12-07), except the ones that say this pod does not know the target, client, connection or
+  store of the message (outbox-t123, 2026-12-24): in a rolling deploy a pod of the version before
+  claims messages only the new version can send, so they are counted and wait like any failure.
+  A client status parks at the first failure too: an error with a client status (4xx) other than 408, 409, 423, 425 and 429
   (outbox-4): the target refused the message as it is (a 422 of an API, a webhook type that is
   not valid, a broker message too large), and nine more tries would be refused the same way.
 - A cron deadline prevents new sends after the deadline, including after a slow claim. A send

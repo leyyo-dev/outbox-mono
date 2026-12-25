@@ -19,7 +19,7 @@ import { memoryOutboxStore } from './memory-store.ts';
 import { outboxMetrics } from './metrics.ts';
 import { type OutboxWriter, OutboxWriterImpl } from './outbox-writer.ts';
 import { OutboxRelay, type OutboxRelayOptions } from './relay.ts';
-import type { OutboxStats, OutboxStore, OutboxTransaction } from './store.ts';
+import type { OutboxStats, OutboxStore, OutboxTransaction, OutboxUnparkFilter } from './store.ts';
 
 /** The name of the outbox `outboxes.get()` answers without a name. */
 export const OUTBOX_DEFAULT_NAME = 'main';
@@ -50,7 +50,10 @@ export interface Outbox {
   readonly storeName: string;
   /** Writes in the caller's transaction; without one, outside any (where the store allows it). */
   in(tx?: OutboxTransaction): OutboxWriter;
-  /** Sends one batch of the due messages by hand; answers how many it sent. */
+  /**
+   * Sends one batch of the due messages by hand; answers how many it sent. The messages of an
+   * unavailable target wait and the others of the batch go; its error is thrown at the end.
+   */
   runOnce(): Promise<number>;
   /**
    * Sends batches until one is not full, for a platform cron, and resolves when it is done; nothing
@@ -60,6 +63,13 @@ export interface Outbox {
    * messages when it comes; a send already in progress can finish and be acknowledged.
    */
   tick(deadline?: Date): Promise<number>;
+  /**
+   * Makes parked messages due again once what parked them is repaired (a partner that was down
+   * longer than the tries, a wrong address), with no failure counted: all of them, or those of the
+   * filter. Answers how many.
+   * @throws {DeveloperError} `leyyo.outbox.unpark-unsupported` for a store that cannot.
+   */
+  unpark(filter?: OutboxUnparkFilter): Promise<number>;
   /** How many messages wait. */
   stats(): Promise<OutboxStats>;
 }
@@ -141,6 +151,9 @@ export interface Outboxes {
   $testReset(): void;
 }
 
+/** How long a target may be unavailable before the check of its outbox is `DOWN`. */
+const UNAVAILABLE_DOWN_MS = 300_000;
+
 const NAME = /^[a-z][a-z0-9-]{0,62}$/;
 
 const log = logger.named('leyyo.outbox.outboxes');
@@ -186,6 +199,27 @@ class OutboxImpl implements Outbox {
 
   tick(deadline?: Date): Promise<number> {
     return this.relay.tick(deadline);
+  }
+
+  async unpark(filter: OutboxUnparkFilter = {}): Promise<number> {
+    if (this.store.unpark === undefined) {
+      throw new DeveloperError(
+        'leyyo.outbox.unpark-unsupported',
+        `The store ${this.store.name} of the outbox ${this.name} cannot unpark messages`,
+        {
+          outbox: this.name,
+          store: this.store.name,
+          hint: 'A parked message goes again only when its store makes it due; this store has no unpark.',
+          fix: 'Add unpark(filter) to the OutboxStore (outboxStoreSuite of @leyyo/outbox-testing checks it), or use a store that has it: OutboxSql, OutboxDocument.',
+        },
+      );
+    }
+    const count = await this.store.unpark(filter);
+    if (count > 0) {
+      log.info('parked messages of an outbox are due again', { outbox: this.name, count });
+      this.relay.wake();
+    }
+    return count;
   }
 
   stats(): Promise<OutboxStats> {
@@ -478,7 +512,10 @@ class OutboxesImpl implements Outboxes {
     this._memoryChecked.add(outbox);
   }
 
-  /** A non-critical check per outbox: `DOWN` while messages are parked. */
+  /**
+   * A non-critical check per outbox: `DOWN` while messages are parked, or while a target has been
+   * unavailable for `UNAVAILABLE_DOWN_MS`; `unavailable` of its details names those targets.
+   */
   private _registerHealth(outbox: OutboxImpl): void {
     const name = `outbox-${outbox.name}`;
     if (healthChecks.has(name)) {
@@ -494,8 +531,14 @@ class OutboxesImpl implements Outboxes {
         }
         const stats = await current.store.stats();
         outboxMetrics.backlog(current.name, stats.backlog);
-        const details = { store: current.store.name, ...stats };
-        return { status: stats.parked > 0 ? 'DOWN' : 'UP', details };
+        const unavailable = current.relay.unavailable;
+        const details = {
+          store: current.store.name,
+          ...stats,
+          ...(unavailable.length === 0 ? {} : { unavailable }),
+        };
+        const isStuck = unavailable.some((t) => t.sinceMs >= UNAVAILABLE_DOWN_MS);
+        return { status: stats.parked > 0 || isStuck ? 'DOWN' : 'UP', details };
       },
     });
   }

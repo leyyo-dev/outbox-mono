@@ -1,10 +1,12 @@
 import { DeveloperError } from '@leyyo/core';
 import type {
   OutboxDraft,
+  OutboxRoute,
   OutboxRow,
   OutboxStats,
   OutboxStore,
   OutboxTransaction,
+  OutboxUnparkFilter,
 } from './store.ts';
 
 /** A transaction that runs work after its commit (`afterCommit` of a `@leyyo/sql` transaction). */
@@ -75,7 +77,12 @@ class OutboxMemoryStore implements OutboxStore {
     return Promise.resolve();
   }
 
-  claim(owner: string, limit: number, leaseMs: number): Promise<readonly OutboxRow[]> {
+  claim(
+    owner: string,
+    limit: number,
+    leaseMs: number,
+    closed: readonly OutboxRoute[] = [],
+  ): Promise<readonly OutboxRow[]> {
     const now = Date.now();
     const ordered = [...this._entries.values()].sort((a, b) => a.seq - b.seq);
     const blocked = new Set<string>();
@@ -86,6 +93,7 @@ class OutboxMemoryStore implements OutboxStore {
         claimed.length < limit &&
         (key === undefined || !blocked.has(key)) &&
         !entry.isParked &&
+        !closed.some((c) => this._isOf(entry.draft, c)) &&
         (entry.retryAt === undefined || entry.retryAt <= now) &&
         (entry.claimedUntil === undefined || entry.claimedUntil <= now);
       if (!isDue) {
@@ -138,6 +146,22 @@ class OutboxMemoryStore implements OutboxStore {
     return Promise.resolve();
   }
 
+  unpark(filter: OutboxUnparkFilter): Promise<number> {
+    let count = 0;
+    for (const [id, entry] of this._entries) {
+      if (
+        entry.isParked &&
+        (filter.ids === undefined || filter.ids.includes(id)) &&
+        (filter.target === undefined || filter.target === entry.draft.target)
+      ) {
+        entry.isParked = false;
+        entry.attempts = 0;
+        count++;
+      }
+    }
+    return Promise.resolve(count);
+  }
+
   stats(): Promise<OutboxStats> {
     let parked = 0;
     for (const entry of this._entries.values()) {
@@ -146,6 +170,10 @@ class OutboxMemoryStore implements OutboxStore {
       }
     }
     return Promise.resolve({ backlog: this._entries.size - parked, parked });
+  }
+
+  private _isOf(draft: OutboxDraft, route: OutboxRoute): boolean {
+    return draft.target === route.target && draft.connection === route.connection;
   }
 
   private _held(id: string, owner: string): MemoryEntry | undefined {

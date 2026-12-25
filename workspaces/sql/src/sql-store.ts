@@ -1,10 +1,12 @@
 import { backgroundWork, BaseError, DeveloperError, logger, systemInfo } from '@leyyo/core';
 import type {
   OutboxDraft,
+  OutboxRoute,
   OutboxRow,
   OutboxStats,
   OutboxStore,
   OutboxTransaction,
+  OutboxUnparkFilter,
 } from '@leyyo/outbox';
 import type { SqlBase, SqlExecutor, SqlParams, SqlResult } from '@leyyo/sql';
 
@@ -277,13 +279,14 @@ const DIALECTS: Readonly<Record<string, SqlDialect>> = {
   },
 };
 
-/** One claim: the connection, its dialect, the round's owner, the limit and the lease. */
+/** One claim: the connection, its dialect, the round's owner, the limit, the lease, what it leaves out. */
 interface ClaimCall {
   readonly db: SqlBase;
   readonly dialect: SqlDialect;
   readonly owner: string;
   readonly count: number;
   readonly lease: number;
+  readonly closed: readonly OutboxRoute[];
 }
 
 /** The columns of a claimed row, of the alias `o`. */
@@ -315,6 +318,9 @@ const SPANNER_COLUMNS = [
   'committed_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)',
   'seq INT64 NOT NULL',
 ].join(', ');
+
+/** The ids of one statement of `unpark`: every database takes this many in a list. */
+const UNPARK_IDS = 500;
 
 const TABLE = /^[a-z_][a-z0-9_]{0,47}$/;
 
@@ -646,7 +652,12 @@ export class OutboxSqlStore implements OutboxStore {
    * short transaction where the dialect has it (outbox-3), otherwise with one conditional update
    * per message.
    */
-  async claim(owner: string, limit: number, leaseMs: number): Promise<readonly OutboxRow[]> {
+  async claim(
+    owner: string,
+    limit: number,
+    leaseMs: number,
+    closed: readonly OutboxRoute[] = [],
+  ): Promise<readonly OutboxRow[]> {
     const { db, dialect } = await this._resolve();
     const call: ClaimCall = {
       db,
@@ -654,6 +665,7 @@ export class OutboxSqlStore implements OutboxStore {
       owner,
       count: Math.max(1, Math.floor(limit)),
       lease: Math.max(1, Math.floor(leaseMs)),
+      closed,
     };
     if (dialect.skipLocked === 'statement') {
       return this._claimInStatement(call);
@@ -666,12 +678,25 @@ export class OutboxSqlStore implements OutboxStore {
 
   /**
    * The condition of a claimable row `o`: of this outbox and application (parameters 1 and 2),
-   * due, not parked, not claimed, and every older message of its key due and unclaimed too.
+   * due, not parked, not claimed, of no closed target, and every older message of its key so too.
+   * The closed targets are the parameters from `first` on (`_closedParams`), each one bound where
+   * it stands: a `?` names no parameter twice.
    */
-  private _claimable(dialect: SqlDialect): string {
+  private _claimable({ dialect, closed }: ClaimCall, first: number): string {
     const p = (index: number): string => dialect.param(index);
     const now = dialect.now;
-    return `o.outbox = ${p(1)} AND o.service = ${p(2)} AND o.parked_at IS NULL AND (o.retry_at IS NULL OR o.retry_at <= ${now}) AND (o.claimed_until IS NULL OR o.claimed_until <= ${now}) AND (o.order_key IS NULL OR NOT EXISTS (SELECT 1 FROM ${this._table} b WHERE b.outbox = o.outbox AND b.service = o.service AND b.order_key = o.order_key AND ${this._older(dialect, 'b', 'o')} AND (b.parked_at IS NOT NULL OR b.retry_at > ${now} OR b.claimed_until > ${now})))`;
+    let next = first;
+    const isClosed = (a: string): string[] =>
+      closed.map(() => `(${a}.target = ${p(next++)} AND ${a}.connection = ${p(next++)})`);
+    const open = isClosed('o').map((c) => ` AND NOT ${c}`);
+    const held = isClosed('b').map((c) => ` OR ${c}`);
+    return `o.outbox = ${p(1)} AND o.service = ${p(2)}${open.join('')} AND o.parked_at IS NULL AND (o.retry_at IS NULL OR o.retry_at <= ${now}) AND (o.claimed_until IS NULL OR o.claimed_until <= ${now}) AND (o.order_key IS NULL OR NOT EXISTS (SELECT 1 FROM ${this._table} b WHERE b.outbox = o.outbox AND b.service = o.service AND b.order_key = o.order_key AND ${this._older(dialect, 'b', 'o')} AND (b.parked_at IS NOT NULL OR b.retry_at > ${now} OR b.claimed_until > ${now}${held.join('')})))`;
+  }
+
+  /** The parameters of the closed targets in `_claimable`: of the row, then of the older ones. */
+  private _closedParams(closed: readonly OutboxRoute[]): string[] {
+    const params = closed.flatMap((c) => [c.target, c.connection]);
+    return [...params, ...params];
   }
 
   /**
@@ -685,13 +710,14 @@ export class OutboxSqlStore implements OutboxStore {
     const { db, dialect, owner, count, lease } = call;
     const p = (index: number): string => dialect.param(index);
     const t = this._table;
-    const statement = `WITH picked AS (SELECT o.seq, o.order_key FROM ${t} o WHERE ${this._claimable(dialect)} ORDER BY o.seq ${dialect.limit(count)} FOR UPDATE SKIP LOCKED), taken AS (SELECT k.seq FROM picked k WHERE k.order_key IS NULL OR NOT EXISTS (SELECT 1 FROM ${t} b WHERE b.outbox = ${p(1)} AND b.service = ${p(2)} AND b.order_key = k.order_key AND b.seq < k.seq AND b.seq NOT IN (SELECT seq FROM picked))) UPDATE ${t} o SET claimed_by = ${p(3)}, claimed_until = ${dialect.now} + ${p(4)} FROM taken WHERE o.seq = taken.seq RETURNING ${CLAIMED_COLUMNS}`;
+    const statement = `WITH picked AS (SELECT o.seq, o.order_key FROM ${t} o WHERE ${this._claimable(call, 5)} ORDER BY o.seq ${dialect.limit(count)} FOR UPDATE SKIP LOCKED), taken AS (SELECT k.seq FROM picked k WHERE k.order_key IS NULL OR NOT EXISTS (SELECT 1 FROM ${t} b WHERE b.outbox = ${p(1)} AND b.service = ${p(2)} AND b.order_key = k.order_key AND b.seq < k.seq AND b.seq NOT IN (SELECT seq FROM picked))) UPDATE ${t} o SET claimed_by = ${p(3)}, claimed_until = ${dialect.now} + ${p(4)} FROM taken WHERE o.seq = taken.seq RETURNING ${CLAIMED_COLUMNS}`;
     try {
       const answer = await db.execute(statement, [
         this._outbox,
         this._serviceIn(dialect),
         owner,
         lease,
+        ...this._closedParams(call.closed),
       ]);
       return await this._claimedOf(answer.rows);
     } catch (e) {
@@ -716,8 +742,8 @@ export class OutboxSqlStore implements OutboxStore {
         async (tx) => {
           const picked = (
             await tx.execute(
-              `SELECT ${CLAIMED_COLUMNS} FROM ${t} o WHERE ${this._claimable(dialect)} ORDER BY o.seq ${dialect.limit(count)} FOR UPDATE SKIP LOCKED`,
-              [this._outbox, service],
+              `SELECT ${CLAIMED_COLUMNS} FROM ${t} o WHERE ${this._claimable(call, 3)} ORDER BY o.seq ${dialect.limit(count)} FOR UPDATE SKIP LOCKED`,
+              [this._outbox, service, ...this._closedParams(call.closed)],
             )
           ).rows.map((r) => this._rowOf(r));
           if (picked.length === 0) {
@@ -820,8 +846,12 @@ export class OutboxSqlStore implements OutboxStore {
     const t = this._table;
     const now = dialect.now;
     const found = await db.execute(
-      `SELECT ${CLAIMED_COLUMNS} FROM ${t} o WHERE ${this._claimable(dialect)} ORDER BY ${dialect.order?.('o') ?? 'o.seq'} ${dialect.limit(count)}`,
-      this._paramsOf(dialect, [this._outbox, this._serviceIn(dialect)]),
+      `SELECT ${CLAIMED_COLUMNS} FROM ${t} o WHERE ${this._claimable(call, 3)} ORDER BY ${dialect.order?.('o') ?? 'o.seq'} ${dialect.limit(count)}`,
+      this._paramsOf(dialect, [
+        this._outbox,
+        this._serviceIn(dialect),
+        ...this._closedParams(call.closed),
+      ]),
     );
     const claimed: OutboxRow[] = [];
     // Keys with a selected message this claim did not take: their later ones wait behind it.
@@ -925,6 +955,33 @@ export class OutboxSqlStore implements OutboxStore {
       `UPDATE ${this._table} SET attempts = ${this._int(dialect, 1)}, failure = ${p(2)}, retry_at = ${retryAt}, parked_at = ${parkedAt}, claimed_by = NULL, claimed_until = NULL WHERE id = ${p(at + 1)} AND claimed_by = ${p(at + 2)}`,
       this._paramsOf(dialect, params),
     );
+  }
+
+  /**
+   *
+   */
+  async unpark(filter: OutboxUnparkFilter): Promise<number> {
+    const { db, dialect } = await this._resolve();
+    const p = (index: number): string => dialect.param(index);
+    const own: unknown[] = [this._outbox, this._serviceIn(dialect)];
+    let where = `outbox = ${p(1)} AND service = ${p(2)} AND parked_at IS NOT NULL`;
+    if (filter.target !== undefined) {
+      own.push(filter.target);
+      where += ` AND target = ${p(3)}`;
+    }
+    const update = `UPDATE ${this._table} SET parked_at = NULL, retry_at = NULL, attempts = 0, failure = NULL WHERE ${where}`;
+    if (filter.ids === undefined) {
+      return (await db.execute(update, this._paramsOf(dialect, own))).affected;
+    }
+    const ids = [...new Set(filter.ids)];
+    let count = 0;
+    for (let start = 0; start < ids.length; start += UNPARK_IDS) {
+      const part = ids.slice(start, start + UNPARK_IDS);
+      const list = part.map((_id, index) => p(own.length + index + 1)).join(', ');
+      const params = this._paramsOf(dialect, [...own, ...part]);
+      count += (await db.execute(`${update} AND id IN (${list})`, params)).affected;
+    }
+    return count;
   }
 
   /**

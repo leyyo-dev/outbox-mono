@@ -1,6 +1,6 @@
 {
   "name": "@leyyo/outbox-document",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "The outbox of the Leyyo platform on a document store of @leyyo/document: MongoDB, Couchbase, Cosmos DB, DynamoDB, Firestore, written in the caller's transaction",
   "keywords": [
     "leyyo",

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.11 (2026-12-25)
+
+outbox: claims, parked events and handlers hold on failures
+
 ## 0.1.10 (2026-12-24)
 
 tests: the tick-only relay on PostgreSQL and MySQL (outbox-t122)

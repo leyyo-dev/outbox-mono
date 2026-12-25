@@ -1,6 +1,6 @@
 {
   "name": "@leyyo/outbox-testing",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "description": "The shared tests of the outbox stores of the Leyyo platform, on Vitest (outboxStoreSuite), and drafts to write in tests: a dev dependency of tests, never of production code",
   "keywords": [
     "leyyo",

@@ -2,6 +2,8 @@ import { BaseError, DeveloperError, logger, systemInfo } from '@leyyo/core';
 import {
   DocumentChangedError,
   DocumentMissingError,
+  DocumentScanLimitError,
+  DocumentTimeoutError,
   type DocumentBase,
   type DocumentCollection,
   type DocumentRecord,
@@ -11,10 +13,13 @@ import {
 } from '@leyyo/document';
 import type {
   OutboxDraft,
+  OutboxRoute,
+  OutboxClaim,
   OutboxRow,
   OutboxStats,
   OutboxStore,
   OutboxTransaction,
+  OutboxUnparkFilter,
 } from '@leyyo/outbox';
 
 const log = logger.named('leyyo.outbox.DocumentStore');
@@ -37,8 +42,30 @@ const NEVER = Number.MAX_SAFE_INTEGER;
 /** How many candidates a claim reads per query, at least. */
 const MIN_PAGE = 50;
 
-/** How many pages of candidates one claim reads at most, so a blocked backlog costs a bound. */
+/**
+ * How many pages of candidates one claim reads, so a blocked backlog costs a bound; a claim that
+ * found nothing goes on as long as the relay gives it time.
+ */
 const MAX_PAGES = 4;
+
+/**
+ * How many closed targets a query leaves out; the claim passes the others itself. DynamoDB takes
+ * 300 operators and 4 KB an expression, and one target is 14 operators.
+ */
+const MAX_LEFT_OUT = 10;
+
+/** How many times a sample is narrowed to the oldest messages; each leaves about a tenth. */
+const MAX_SAMPLES = 6;
+
+/** How many pages one sample holds. */
+const SAMPLE_PAGES = 10;
+
+/**
+ * How the due messages are found: `left-out`, one ordered query without the closed targets;
+ * `passed`, one with them, for a store that answers `or` only by a scan (Firestore); `sampled`,
+ * queries without an order, for a store that sorts only by a scan (DynamoDB, CouchDB).
+ */
+type DueRead = 'left-out' | 'passed' | 'sampled';
 
 /** A message as a document of the collection. */
 interface OutboxDocumentValue extends DocumentValue {
@@ -68,6 +95,12 @@ type ServiceSource = () => string;
 
 const SERVICE_OF_PROCESS: ServiceSource = () => systemInfo.serviceName ?? '';
 
+/** The slowest query of a claim so far, and the lease its messages get. */
+interface ClaimTimer {
+  slowestMs: number;
+  readonly lease: number;
+}
+
 /**
  * The store of an outbox on a document store of `@leyyo/document` (outbox-5): a message is a
  * document written in the caller's transaction (`DocumentTransaction`), so it is committed or
@@ -81,6 +114,10 @@ const SERVICE_OF_PROCESS: ServiceSource = () => systemInfo.serviceName ?? '';
  * @internal
  */
 export class OutboxDocumentStore implements OutboxStore {
+  /** Learned from the refusals of the store (`_dueAfter`). */
+  private _dueRead: DueRead = 'left-out';
+  /** Whether a slow query was warned of. */
+  private _hasWarnedSlow = false;
   private _collectionName: string | undefined;
   private readonly _collectionSource: () => string;
 
@@ -236,7 +273,13 @@ export class OutboxDocumentStore implements OutboxStore {
   /**
    *
    */
-  async claim(owner: string, limit: number, leaseMs: number): Promise<readonly OutboxRow[]> {
+  async claim(
+    owner: string,
+    limit: number,
+    leaseMs: number,
+    closed: readonly OutboxRoute[] = [],
+    untilMs = 0,
+  ): Promise<OutboxClaim> {
     const collection = this._collection();
     const wanted = Math.max(1, Math.floor(limit));
     const lease = Math.max(1, Math.floor(leaseMs));
@@ -246,41 +289,83 @@ export class OutboxDocumentStore implements OutboxStore {
     const takenOfKey = new Map<string, number>();
     const blocked = new Set<string>();
     const claimed: OutboxRow[] = [];
+    let hasMore: boolean;
+    const halfAt = Date.now() + lease / 2;
+    // The lease runs from the first message taken, and the sends need most of it: a query as slow
+    // as the slowest one so far has to end in its first quarter.
+    let takenAt: number | undefined;
+    let firstTaken = 0;
+    const timer = { slowestMs: 0, lease };
+    const isLeaseUsed = (): boolean =>
+      takenAt !== undefined && Date.now() + timer.slowestMs >= takenAt + lease / 4;
     try {
       // The next page starts after the last message read: a claimed one leaves the due ones, so
       // an offset would skip messages.
       let after = -1;
-      for (let index = 0; index < MAX_PAGES && claimed.length < wanted; index++) {
-        const found = await collection.find({
-          where: [
-            ...this._own(),
-            { path: 'dueAt', op: 'lte', values: [Date.now()] },
-            { path: 'seq', op: 'gt', values: [after] },
-          ],
-          orderBy: [{ path: 'seq', direction: 'asc' }],
-          limit: page,
-          isConsistent: true,
-        });
-        for (const record of found) {
-          if (claimed.length >= wanted) {
+      // The first page is the oldest messages, at every claim; the others go on where the last
+      // claim ended, so each message is reached however many blocked ones are before it.
+      let place: number | undefined;
+      let hasEnded = false;
+      for (let index = 0; !hasEnded && claimed.length < wanted; index++) {
+        const now = Date.now();
+        if (index > 0 && claimed.length > 0 && (index >= MAX_PAGES || isLeaseUsed())) {
+          break;
+        }
+        // Without a message there is no lease: the time only keeps a claim short.
+        const isLate = now >= halfAt || (index >= MAX_PAGES && now >= untilMs);
+        if (index > 1 && isLate) {
+          break;
+        }
+        if (index === 1) {
+          place = await this._placeOf(collection);
+          if (isLate && place < after) {
+            // The next claim goes on here: it never spends all its time on the oldest page again.
             break;
           }
+          after = Math.max(after, place);
+        }
+        // The oldest messages may all be blocked: half of the time stays for those after them.
+        const pageUntil =
+          takenAt === undefined ? (index === 0 ? halfAt - lease / 4 : halfAt) : takenAt + lease / 4;
+        const found = await this._dueAfter(collection, after, page, closed, pageUntil, timer);
+        const recordsUntil = Math.max(pageUntil, Date.now() + lease / 8);
+        let seen = 0;
+        for (const record of found) {
+          const isOver =
+            takenAt === undefined ? seen > 0 && Date.now() >= recordsUntil : isLeaseUsed();
+          if (claimed.length >= wanted || isOver) {
+            break;
+          }
+          seen++;
           const value = record.value as OutboxDocumentValue;
           after = value.seq;
           const key = value.orderKey;
+          if (this._isClosed(value, closed)) {
+            // One the query did not leave out; it holds the later ones of its key.
+            if (key !== null) {
+              blocked.add(key);
+            }
+            continue;
+          }
           if (key !== null) {
             if (blocked.has(key)) {
               continue;
             }
             // Every older message of the key still in the collection must be one taken here.
             const taken = takenOfKey.get(key) ?? 0;
-            if ((await this._countOlder(collection, key, value.seq)) !== taken) {
+            const older = await this._timed(timer, () =>
+              this._countOlder(collection, key, value.seq),
+            );
+            if (older !== taken) {
               blocked.add(key);
               continue;
             }
           }
+          const at = Date.now();
           const row = await this._take(collection, record, owner, lease);
           if (row !== undefined) {
+            takenAt ??= at;
+            firstTaken = claimed.length === 0 ? value.seq : firstTaken;
             claimed.push(row);
             if (key !== null) {
               takenOfKey.set(key, (takenOfKey.get(key) ?? 0) + 1);
@@ -289,10 +374,15 @@ export class OutboxDocumentStore implements OutboxStore {
             blocked.add(key);
           }
         }
-        if (found.length < page) {
-          break;
-        }
+        hasEnded = found.length < page && seen === found.length;
       }
+      // At the end the next claim starts over. A claim that neither took a message nor moved the
+      // place does not promise more, so a tick never repeats it. After its time the tick may give
+      // back what was taken, so the next claim goes on at the first of them, not past it.
+      const isGivenBack = takenAt !== undefined && untilMs > 0 && Date.now() >= untilMs;
+      const next = isGivenBack ? Math.max(place ?? -1, firstTaken - 1) : hasEnded ? -1 : after;
+      const isKept = place !== undefined && (await this._keepPlace(collection, place, next));
+      hasMore = !hasEnded && (claimed.length > 0 || isKept);
     } catch (e) {
       // A claim that may have been written is given back, so the message goes at once, not
       // after its lease.
@@ -302,7 +392,181 @@ export class OutboxDocumentStore implements OutboxStore {
       );
       throw e;
     }
-    return claimed;
+    // Not enumerable: the claim still compares and prints as the plain array of its messages.
+    return Object.defineProperties(claimed, {
+      hasMore: { value: hasMore },
+      claimedAtMs: { value: takenAt },
+    });
+  }
+
+  /**
+   * Where the last claim that read more than its first page ended, -1 for the end. It is kept in
+   * the collection: a function or a cron starts a new process for every tick.
+   */
+  private async _placeOf(collection: DocumentCollection): Promise<number> {
+    const seq = (await collection.get(this._placeKey()))?.value['after'];
+    return typeof seq === 'number' ? seq : -1;
+  }
+
+  /** Keeps the place, and tells whether it did; else the next claim reads the same pages again. */
+  private async _keepPlace(
+    collection: DocumentCollection,
+    before: number,
+    after: number,
+  ): Promise<boolean> {
+    if (after === before) {
+      return false;
+    }
+    try {
+      await collection.upsert(this._placeKey(), { after });
+      return true;
+    } catch (e) {
+      log.warn('the place of an outbox claim could not be kept', BaseError.cast(e), {
+        outbox: this._outbox,
+      });
+      return false;
+    }
+  }
+
+  /** The key of the place; like the counter, it has none of the fields of a message. */
+  private _placeKey(): string {
+    return `leyyo-outbox-place:${this._service()}:${this._outbox}`;
+  }
+
+  /**
+   * One page of due messages after `after`, oldest first, without those of the first closed
+   * targets where the store can leave them out. A store that would scan for it refuses a long
+   * backlog at its scan limit; the next way (`DueRead`) is kept from then on.
+   */
+  private async _dueAfter(
+    collection: DocumentCollection,
+    after: number,
+    limit: number,
+    closed: readonly OutboxRoute[],
+    pageUntil: number,
+    timer: ClaimTimer,
+  ): Promise<readonly DocumentRecord[]> {
+    const due: readonly DocumentWhere[] = [
+      ...this._own(),
+      { path: 'dueAt', op: 'lte', values: [Date.now()] },
+      { path: 'seq', op: 'gt', values: [after] },
+    ];
+    const open: readonly DocumentWhere[] = [
+      ...due,
+      ...closed.slice(0, MAX_LEFT_OUT).map((c): DocumentWhere => ({
+        or: [
+          [{ path: 'target', op: 'not-eq', values: [c.target] }],
+          [{ path: 'connection', op: 'not-eq', values: [c.connection] }],
+        ],
+      })),
+    ];
+    if (this._dueRead === 'left-out') {
+      const found = await this._timed(timer, () => this._sorted(collection, open, limit));
+      if (found !== undefined) {
+        return found;
+      }
+      this._dueRead = closed.length === 0 ? 'sampled' : 'passed';
+    }
+    if (this._dueRead === 'passed') {
+      const found = await this._timed(timer, () => this._sorted(collection, due, limit));
+      if (found !== undefined) {
+        return found;
+      }
+      this._dueRead = 'sampled';
+    }
+    return this._sampled(collection, open, limit, pageUntil, timer);
+  }
+
+  /** The oldest messages of an ordered query, or `undefined` when it is over the scan limit. */
+  private async _sorted(
+    collection: DocumentCollection,
+    where: readonly DocumentWhere[],
+    limit: number,
+  ): Promise<readonly DocumentRecord[] | undefined> {
+    try {
+      return await collection.find({
+        where,
+        orderBy: [{ path: 'seq', direction: 'asc' }],
+        limit,
+        isConsistent: true,
+      });
+    } catch (e) {
+      if (e instanceof DocumentScanLimitError) {
+        return undefined;
+      }
+      throw e;
+    }
+  }
+
+  /** Runs a query of a claim and keeps the time of the slowest one. */
+  private async _timed<T>(timer: ClaimTimer, query: () => Promise<T>): Promise<T> {
+    const startedAt = Date.now();
+    try {
+      return await query();
+    } finally {
+      const tookMs = Date.now() - startedAt;
+      timer.slowestMs = Math.max(timer.slowestMs, tookMs);
+      if (tookMs > timer.lease / 4 && !this._hasWarnedSlow) {
+        this._hasWarnedSlow = true;
+        log.warn('a query of an outbox claim takes long for its lease', {
+          outbox: this._outbox,
+          tookMs,
+          leaseMs: timer.lease,
+          fix: 'Raise leaseMs of the outbox, or look at the index and the size of its collection.',
+        });
+      }
+    }
+  }
+
+  /**
+   * The oldest messages without an ordered query: some that match, in any order, then only those up
+   * to the oldest page of them, until a sample holds all that are left. A sample that takes too
+   * long, or the end of the time (`pageUntil`), leaves the page of the one before, which is old but maybe not the oldest; the order of a
+   * key is checked at the claim all the same.
+   */
+  private async _sampled(
+    collection: DocumentCollection,
+    where: readonly DocumentWhere[],
+    limit: number,
+    pageUntil: number,
+    timer: ClaimTimer,
+  ): Promise<readonly DocumentRecord[]> {
+    const size = limit * SAMPLE_PAGES;
+    let oldest: DocumentRecord[] = [];
+    for (let index = 0; index < MAX_SAMPLES; index++) {
+      const last = oldest.at(-1);
+      let sample: DocumentRecord[];
+      try {
+        sample = await this._timed(timer, () =>
+          collection.find({
+            where:
+              last === undefined
+                ? where
+                : [...where, { path: 'seq', op: 'lte', values: [this._seqOf(last)] }],
+            limit: size,
+            isConsistent: true,
+          }),
+        );
+      } catch (e) {
+        if (last !== undefined && e instanceof DocumentTimeoutError) {
+          break;
+        }
+        throw e;
+      }
+      oldest = sample.sort((a, b) => this._seqOf(a) - this._seqOf(b)).slice(0, limit);
+      if (sample.length < size || Date.now() >= pageUntil) {
+        break;
+      }
+    }
+    return oldest;
+  }
+
+  private _seqOf(record: DocumentRecord): number {
+    return (record.value as OutboxDocumentValue).seq;
+  }
+
+  private _isClosed(value: OutboxDocumentValue, closed: readonly OutboxRoute[]): boolean {
+    return closed.some((c) => c.target === value.target && c.connection === value.connection);
   }
 
   /** How many older messages of the same key and application are still in the collection. */
@@ -416,6 +680,49 @@ export class OutboxDocumentStore implements OutboxStore {
       dueAt: isParked ? NEVER : Date.now() + Math.max(0, Math.floor(failure.retryAfterMs ?? 0)),
       claimedBy: null,
     }));
+  }
+
+  /**
+   *
+   */
+  async unpark(filter: OutboxUnparkFilter): Promise<number> {
+    const ids = filter.ids === undefined ? undefined : new Set(filter.ids);
+    if (ids?.size === 0) {
+      return 0;
+    }
+    const collection = this._collection();
+    let count = 0;
+    let after = -1;
+    for (;;) {
+      const found = await collection.find({
+        where: [
+          ...this._own(),
+          { path: 'dueAt', op: 'eq', values: [NEVER] },
+          { path: 'seq', op: 'gt', values: [after] },
+        ],
+        orderBy: [{ path: 'seq', direction: 'asc' }],
+        limit: MIN_PAGE,
+        isConsistent: true,
+      });
+      for (const record of found) {
+        const value = record.value as OutboxDocumentValue;
+        after = value.seq;
+        if (
+          (ids === undefined || ids.has(record.key)) &&
+          (filter.target === undefined || filter.target === value.target) &&
+          (await this._replaceIf(collection, record, (current) =>
+            current.isParked
+              ? { ...current, attempts: 0, failure: null, isParked: false, dueAt: 0 }
+              : undefined,
+          ))
+        ) {
+          count++;
+        }
+      }
+      if (found.length < MIN_PAGE) {
+        return count;
+      }
+    }
   }
 
   /**

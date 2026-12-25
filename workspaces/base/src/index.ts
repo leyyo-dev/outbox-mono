@@ -27,10 +27,13 @@ export type {
 export type { OutboxRelayOptions } from './relay.ts';
 export type {
   OutboxDraft,
+  OutboxClaim,
   OutboxRow,
+  OutboxRoute,
   OutboxStats,
   OutboxStore,
   OutboxTransaction,
+  OutboxUnparkFilter,
 } from './store.ts';
 export {
   OUTBOX_EVENT_ID_HEADER,

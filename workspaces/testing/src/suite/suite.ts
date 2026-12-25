@@ -226,6 +226,104 @@ export function outboxStoreSuite(name: string, open: () => Promise<OutboxSuiteSu
       assert.deepEqual(await subject.store.stats(), { backlog: 2, parked: 1 });
     });
 
+    test('[outbox-t133] a claim leaves out the messages of closed targets and what waits behind them', async () => {
+      const subject = await open();
+      const to = (
+        target: string,
+        connection: string,
+        destination: string,
+        orderKey?: string,
+      ): ReturnType<typeof outboxDraft> =>
+        outboxDraft({
+          target,
+          connection,
+          destination,
+          ...(orderKey === undefined ? {} : { orderKey }),
+        });
+      await write(
+        subject,
+        // More than a batch of the oldest are for the closed targets.
+        ...Array.from({ length: 6 }, (_v, index) => to('one', 'main', `down-${String(index)}`)),
+        to('one', 'main', 'held', 'k1'),
+        to('two', 'main', 'behind', 'k1'),
+        to('one', 'other', 'other-connection'),
+        to('two', 'main', 'other-target', 'k2'),
+        to('three', 'main', 'closed-too'),
+      );
+      const closed = [
+        { target: 'one', connection: 'main' },
+        { target: 'three', connection: 'main' },
+      ];
+      assert.deepEqual(
+        (await subject.store.claim('relay-1', 4, LEASE_MS, closed)).map((r) => r.destination),
+        ['other-connection', 'other-target'],
+      );
+      // Open again: everything else goes, oldest first.
+      assert.deepEqual(
+        (await subject.store.claim('relay-1', 20, LEASE_MS, [])).map((r) => r.destination),
+        [
+          ...Array.from({ length: 6 }, (_v, index) => `down-${String(index)}`),
+          'held',
+          'behind',
+          'closed-too',
+        ],
+      );
+    });
+
+    test('[outbox-t135] a claim takes as many closed targets as the relay gives, 100', async () => {
+      const subject = await open();
+      const closed = Array.from({ length: 100 }, (_v, index) => ({
+        target: 'down',
+        connection: `c${String(index)}`,
+      }));
+      const down = closed.map((c, index) =>
+        outboxDraft({ ...c, destination: `down-${String(index)}`, orderKey: 'k' }),
+      );
+      // In two transactions: DynamoDB takes 100 documents in one.
+      await write(subject, ...down.slice(0, 50));
+      await write(subject, ...down.slice(50));
+      await write(
+        subject,
+        outboxDraft({ target: 'up', destination: 'behind', orderKey: 'k' }),
+        outboxDraft({ target: 'up', destination: 'free' }),
+      );
+      assert.deepEqual(
+        (await subject.store.claim('relay-1', 4, LEASE_MS, closed)).map((r) => r.destination),
+        ['free'],
+      );
+    });
+
+    test('[outbox-t126] unpark makes parked messages due again, uncounted, by id or target', async (ctx) => {
+      const subject = await open();
+      const { store } = subject;
+      if (store.unpark === undefined) {
+        ctx.skip('the store has no unpark');
+        return;
+      }
+      const drafts = [
+        outboxDraft({ target: 'one' }),
+        outboxDraft({ target: 'two' }),
+        outboxDraft({ target: 'two' }),
+        outboxDraft({ target: 'one' }),
+      ];
+      await write(subject, ...drafts);
+      const rows = await store.claim('relay-1', 3, LEASE_MS);
+      for (const row of rows) {
+        await store.fail(row.id, 'relay-1', { attempts: 4, name: 'TypeError' });
+      }
+      assert.deepEqual(await store.stats(), { backlog: 1, parked: 3 });
+      assert.equal(await store.unpark({ ids: [] }), 0);
+      assert.equal(await store.unpark({ target: 'one' }), 1);
+      const again = await store.claim('relay-2', 1, LEASE_MS);
+      assert.deepEqual(
+        again.map((r) => [r.id, r.attempts]),
+        [[drafts[0]?.id, 0]],
+      );
+      assert.equal(await store.unpark({ ids: [drafts[2]?.id ?? '', drafts[3]?.id ?? ''] }), 1);
+      assert.equal(await store.unpark({}), 1);
+      assert.deepEqual(await store.stats(), { backlog: 4, parked: 0 });
+    });
+
     test('[outbox-t35] of many relays claiming at once, each message goes to one', async () => {
       const subject = await open();
       await write(subject, ...Array.from({ length: 8 }, () => outboxDraft()));

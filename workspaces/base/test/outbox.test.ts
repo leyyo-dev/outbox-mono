@@ -22,7 +22,9 @@ import {
   OutboxHost,
   outboxes,
   outboxTargets,
+  type OutboxDraft,
   type OutboxMessage,
+  type OutboxTarget,
 } from '@leyyo/outbox';
 
 /** A transaction that runs its `afterCommit` work only when the test commits it. */
@@ -198,6 +200,175 @@ describe('outbox', () => {
     assert.equal(await outbox.runOnce(), 2);
   });
 
+  test('[outbox-t124] an unavailable target holds only its own messages, however many wait', async () => {
+    const down = recordingTarget('down');
+    const healthy = recordingTarget('healthy');
+    const outbox = outboxes.attachMemory('mixed', { batchSize: 5, intervalMs: 20, retryMs: 20 });
+    down.fail(new ServiceUnavailableError('the partner is down'));
+    // More than a batch of the oldest messages are for the target that is down.
+    for (let index = 0; index < 23; index++) {
+      await outbox.in().send('down', `d${String(index)}`, index);
+    }
+    await outbox.in().send('healthy', 'h1', 1);
+    await outbox.in().send('healthy', 'h2', 2, { orderKey: 'k' });
+    for (let round = 0; round < 10 && healthy.sent.length < 2; round++) {
+      await outbox.runOnce().catch((e: unknown) => {
+        assert.ok(e instanceof ServiceUnavailableError);
+      });
+    }
+    testMatch.same(
+      healthy.sent.map((m) => m.destination),
+      ['h1', 'h2'],
+    );
+    // Nothing was counted: all wait, none is parked, and they go once the target is back.
+    testMatch.same(await outbox.stats(), { backlog: 23, parked: 0 });
+    down.fail(undefined);
+    await testTool.until(async () => {
+      await outbox.runOnce();
+      return down.sent.length === 23;
+    });
+    testMatch.same(new Set(down.sent.map((m) => m.destination)).size, 23);
+  });
+
+  test('[outbox-t128] a message behind one of an unavailable target with the same key waits, also for another target', async () => {
+    const down = recordingTarget('down');
+    const healthy = recordingTarget('healthy');
+    down.fail(new ServiceUnavailableError('the partner is down'));
+    for (const batchSize of [2, 100]) {
+      const outbox = outboxes.attachMemory(`keyed-${String(batchSize)}`, { batchSize });
+      await outbox.in().send('down', 'first', 1, { orderKey: 'k' });
+      await outbox.in().send('healthy', 'second', 2, { orderKey: 'k' });
+      await assert.rejects(outbox.runOnce(), ServiceUnavailableError);
+      assert.equal(healthy.sent.length, 0);
+    }
+  });
+
+  test('[outbox-t131] a backlog of an unavailable target longer than its wait never holds the others, and the tick ends', async () => {
+    // A claim takes 20 ms and an update 5 ms, so putting off 20 000 messages one by one takes 100 s:
+    // longer than a target is left alone.
+    let now = 1_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    onTestFinished(() => {
+      vi.restoreAllMocks();
+    });
+    const down = recordingTarget('down');
+    const healthy = recordingTarget('healthy');
+    down.fail(new ServiceUnavailableError('the partner is down'));
+    const memory = memoryOutboxStore();
+    let updates = 0;
+    const slow = <T>(work: () => Promise<T>, ms: number): Promise<T> => {
+      now += ms;
+      updates += ms === 5 ? 1 : 0;
+      return work();
+    };
+    const outbox = outboxes.attach('long', {
+      name: 'slow',
+      open: () => memory.open(),
+      write: (tx, drafts) => memory.write(tx, drafts),
+      claim: (owner, limit, leaseMs, closed) =>
+        slow(() => memory.claim(owner, limit, leaseMs, closed), 20),
+      delete: (id, owner) => slow(() => memory.delete(id, owner), 5),
+      release: (id, owner) => slow(() => memory.release(id, owner), 5),
+      fail: (id, owner, failure) => slow(() => memory.fail(id, owner, failure), 5),
+      stats: () => memory.stats(),
+    });
+    const row = (target: string, index: number): OutboxDraft => ({
+      id: `${target}${String(index)}`,
+      target,
+      connection: 'main',
+      destination: 'd',
+      payload: '1',
+      orderKey: undefined,
+      correlationId: undefined,
+    });
+    await memory.write(
+      undefined,
+      Array.from({ length: 20_000 }, (_v, index) => row('down', index)),
+    );
+    await memory.write(undefined, [row('healthy', 1), row('healthy', 2)]);
+    const startedAt = now;
+    await assert.rejects(outbox.tick(new Date(now + 600_000)), ServiceUnavailableError);
+    assert.equal(healthy.sent.length, 2);
+    assert.ok(now - startedAt < 10_000, `the tick took ${String(now - startedAt)} ms`);
+    assert.ok(updates < 500, `${String(updates)} updates`);
+    testMatch.same(await outbox.stats(), { backlog: 20_000, parked: 0 });
+  });
+
+  test('[outbox-t132] a store that cannot leave a closed target out puts its messages off, and the tick ends', async () => {
+    const down = recordingTarget('down');
+    const healthy = recordingTarget('healthy');
+    down.fail(new ServiceUnavailableError('the partner is down'));
+    const memory = memoryOutboxStore();
+    let claims = 0;
+    const outbox = outboxes.attach(
+      'plain',
+      {
+        name: 'plain',
+        open: () => memory.open(),
+        write: (tx, drafts) => memory.write(tx, drafts),
+        claim: (owner, limit, leaseMs) => {
+          claims++;
+          return memory.claim(owner, limit, leaseMs);
+        },
+        delete: (id, owner) => memory.delete(id, owner),
+        release: (id, owner) => memory.release(id, owner),
+        fail: (id, owner, failure) => memory.fail(id, owner, failure),
+        stats: () => memory.stats(),
+      },
+      { batchSize: 5, intervalMs: 1000 },
+    );
+    for (let index = 0; index < 23; index++) {
+      await outbox.in().send('down', `d${String(index)}`, index);
+    }
+    await outbox.in().send('healthy', 'h1', 1);
+    await assert.rejects(outbox.tick(), ServiceUnavailableError);
+    // The round that closed the target and one that only put off.
+    assert.equal(claims, 2);
+    for (let index = 0; index < 5; index++) {
+      await outbox.tick();
+    }
+    assert.equal(healthy.sent.length, 1);
+    testMatch.same(await outbox.stats(), { backlog: 23, parked: 0 });
+  });
+
+  test('[outbox-t125] parked messages are sent again after unpark, all, of a target or by id', async () => {
+    const first = recordingTarget('first');
+    const second = recordingTarget('second');
+    const outbox = outboxes.attachMemory('healed', { maxAttempts: 1 });
+    first.fail(new TypeError('refused'));
+    second.fail(new TypeError('refused'));
+    await outbox.in().send('first', 'a', 1);
+    await outbox.in().send('first', 'b', 2);
+    await outbox.in().send('second', 'c', 3);
+    await outbox.runOnce();
+    testMatch.same(await outbox.stats(), { backlog: 0, parked: 3 });
+    first.fail(undefined);
+    second.fail(undefined);
+    assert.equal(await outbox.unpark({ target: 'second' }), 1);
+    assert.equal(await outbox.runOnce(), 1);
+    assert.equal(second.sent.length, 1);
+    assert.equal(await outbox.unpark(), 2);
+    assert.equal(await outbox.runOnce(), 2);
+    testMatch.same(await outbox.stats(), { backlog: 0, parked: 0 });
+    // A store of another package that cannot: a developer error, never a silent 0.
+    const store = memoryOutboxStore();
+    const old = outboxes.attach('old', {
+      name: 'old',
+      open: () => store.open(),
+      write: (tx, drafts) => store.write(tx, drafts),
+      claim: (owner, limit, leaseMs) => store.claim(owner, limit, leaseMs),
+      delete: (id, owner) => store.delete(id, owner),
+      release: (id, owner) => store.release(id, owner),
+      fail: (id, owner, failure) => store.fail(id, owner, failure),
+      stats: () => store.stats(),
+    });
+    assert.equal(
+      await testTool.rejectionCodeOf(() => old.unpark()),
+      'leyyo.outbox.unpark-unsupported',
+    );
+  });
+
   test('[outbox-t12] a message that fails too often is parked and turns its check DOWN', async () => {
     const target = recordingTarget();
     const outbox = outboxes.attachMemory('parking', { maxAttempts: 1 });
@@ -216,6 +387,33 @@ describe('outbox', () => {
     target.fail(new DeveloperError('leyyo.test.bad-name', 'The destination is not a valid name'));
     assert.equal(await outbox.runOnce(), 0);
     testMatch.same(await outbox.stats(), { backlog: 0, parked: 1 });
+  });
+
+  test('[outbox-t123] a message of a target this pod does not know waits for a pod that does', async () => {
+    const outbox = outboxes.attachMemory('rolling', { maxAttempts: 3, retryMs: 0 });
+    const sent: string[] = [];
+    const target: OutboxTarget = {
+      send: (message) => {
+        sent.push(message.destination);
+        return Promise.resolve();
+      },
+    };
+    outboxTargets.define('new-target', target);
+    await outbox.in().send('new-target', 'a', 1);
+    await outbox.in().call('new-client', 'POST', '/a', { body: {} });
+    await outbox.in().publish('orders.order-created', {}, { connection: 'new-broker' });
+    await outbox.in().enqueue('orders.send-mail', { data: {} }, { connection: 'new-queue' });
+    // The pod of the version before: it knows none of the four names.
+    outboxTargets.$testReset();
+    assert.equal(await outbox.runOnce(), 0);
+    testMatch.same(await outbox.stats(), { backlog: 4, parked: 0 });
+    // The pod of the new version sends its message.
+    outboxTargets.define('new-target', target);
+    assert.equal(await outbox.runOnce(), 1);
+    testMatch.same(sent, ['a']);
+    // A name no pod knows is still parked, after the last try.
+    assert.equal(await outbox.runOnce(), 0);
+    testMatch.same(await outbox.stats(), { backlog: 0, parked: 3 });
   });
 
   test('[outbox-t13] a stop during a send deletes the sent message, never sends it twice', async () => {
@@ -689,6 +887,34 @@ describe('outbox', () => {
       assert.equal((await outbox.stats()).backlog, 1);
     } finally {
       remove.mockRestore();
+    }
+  });
+
+  test('[outbox-t144] the lease counts from the first message taken, when the claim tells it', async () => {
+    for (const [name, isTold, expected] of [
+      ['told', true, 1],
+      ['untold', false, 0],
+    ] as const) {
+      const memory = memoryOutboxStore();
+      const claim = memory.claim.bind(memory);
+      memory.claim = async (...args) => {
+        // It looks for longer than the lease before it finds one.
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        const claimedAtMs = Date.now();
+        const rows = await claim(...args);
+        return isTold ? Object.assign([...rows], { claimedAtMs }) : rows;
+      };
+      let sent = 0;
+      outboxTargets.define(name, {
+        send: () => {
+          sent++;
+          return Promise.resolve();
+        },
+      });
+      const outbox = outboxes.attach(name, memory, { leaseMs: 100 });
+      await outbox.in().send(name, 'first', 1);
+      await outbox.tick();
+      assert.equal(sent, expected);
     }
   });
 
