@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.12 (2026-12-25)
+
+raise the ranges of packages whose newer names are imported
+
 ## 0.1.11 (2026-12-25)
 
 outbox: claims, parked events and handlers hold on failures
