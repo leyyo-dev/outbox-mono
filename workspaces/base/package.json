@@ -1,6 +1,6 @@
 {
   "name": "@leyyo/outbox",
-  "version": "2.0.18",
+  "version": "2.0.19",
   "description": "The outbox of the Leyyo platform: messages written in the transaction of the business data and sent after the commit by a relay, to a broker, a queue or a target of its own",
   "keywords": [
     "leyyo",
@@ -58,24 +58,24 @@
   },
   "peerDependencies": {
     "@leyyo/broker": "^2.0.114",
-    "@leyyo/core": "^2.0.321",
+    "@leyyo/core": "^2.0.322",
     "@leyyo/http": "^2.0.75",
     "@leyyo/queue": "^2.0.102",
     "@leyyo/util-retry": "^2.0.15",
-    "@leyyo/webhook": "^0.1.16"
+    "@leyyo/webhook": "^0.1.24"
   },
   "devDependencies": {
     "@leyyo/broker": "^2.0.114",
-    "@leyyo/core": "^2.0.321",
+    "@leyyo/core": "^2.0.322",
     "@leyyo/http": "^2.0.75",
     "@leyyo/outbox-testing": "*",
     "@leyyo/protect": "^2.0.35",
     "@leyyo/queue": "^2.0.102",
-    "@leyyo/test": "^2.0.36",
+    "@leyyo/test": "^2.0.51",
     "@leyyo/util-retry": "^2.0.15",
-    "@leyyo/webhook": "^0.1.16",
-    "@leyyo/webhook-signature": "^0.1.12",
-    "@leyyo/webhook-types": "^0.1.8"
+    "@leyyo/webhook": "^0.1.24",
+    "@leyyo/webhook-signature": "^0.1.16",
+    "@leyyo/webhook-types": "^0.1.10"
   },
   "peerDependenciesMeta": {
     "@leyyo/broker": {

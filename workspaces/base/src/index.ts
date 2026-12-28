@@ -1,4 +1,5 @@
 import './leyyo/guard.ts';
+import './literals.ts';
 
 export { OutboxMemoryConfig } from './config/outbox-memory.config.ts';
 export { OutboxSchemaConfig } from './config/outbox-schema.config.ts';

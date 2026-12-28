@@ -1,0 +1,8 @@
+{
+  "leyyo.outbox.OutboxCallMethod": {
+    "POST": "Create or run",
+    "PUT": "Replace",
+    "PATCH": "Change in part",
+    "DELETE": "Delete"
+  }
+}

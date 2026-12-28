@@ -1,4 +1,9 @@
 {
+  "leyyo.outbox.OutboxCallMethod": "2.0.0",
+  "leyyo.outbox.OutboxCallMethod#DELETE": "2.0.0",
+  "leyyo.outbox.OutboxCallMethod#PATCH": "2.0.0",
+  "leyyo.outbox.OutboxCallMethod#POST": "2.0.0",
+  "leyyo.outbox.OutboxCallMethod#PUT": "2.0.0",
   "leyyo.outbox.OutboxMemoryConfig": "2.0.0",
   "leyyo.outbox.OutboxMemoryConfig.reason": "2.0.0",
   "leyyo.outbox.OutboxSchemaConfig": "2.0.0",
