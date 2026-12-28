@@ -1,5 +1,5 @@
 import { Config, Field } from '@leyyo/core';
-import { FQN } from '../namespace.ts';
+import { FQN } from '../leyyo/namespace.ts';
 
 /** Whether the tables of the outboxes are made when the application starts (`OUTBOX_SCHEMA_*`). */
 @Config(FQN, { prefix: 'OUTBOX_SCHEMA', onDemand: true })

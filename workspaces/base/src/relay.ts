@@ -16,6 +16,7 @@ import { outboxMetrics } from './metrics.ts';
 import { OutboxSettings } from './outbox.settings.ts';
 import type { OutboxRoute, OutboxRow, OutboxStore } from './store.ts';
 import { outboxTargets } from './targets.ts';
+import { FQN } from './leyyo/namespace.ts';
 
 /** The tuning of one relay; each value wins over `OutboxSettings`. */
 export interface OutboxRelayOptions {
@@ -53,7 +54,7 @@ const UNKNOWN_HERE: ReadonlySet<string> = new Set([
   'leyyo.webhook.memory-refused',
 ]);
 
-const log = logger.named('leyyo.outbox.OutboxRelay');
+const log = logger.named(FQN.of('OutboxRelay'));
 
 /** The longest time an unavailable target is left alone before a message tries it again. */
 const UNAVAILABLE_MAX_MS = 60_000;

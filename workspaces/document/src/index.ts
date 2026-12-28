@@ -1,4 +1,4 @@
-import './guard.ts';
+import './leyyo/guard.ts';
 
 export { OutboxDocumentConfig } from './config/outbox-document.config.ts';
 export { OutboxDocument, type OutboxDocumentOptions } from './outbox-document.ts';

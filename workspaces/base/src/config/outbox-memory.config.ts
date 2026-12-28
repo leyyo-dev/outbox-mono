@@ -1,5 +1,5 @@
 import { Config, Field } from '@leyyo/core';
-import { FQN } from '../namespace.ts';
+import { FQN } from '../leyyo/namespace.ts';
 
 /** The exception that lets a memory outbox run outside `development` and `test` (`OUTBOX_MEMORY_*`). */
 @Config(FQN, { prefix: 'OUTBOX_MEMORY', onDemand: true })

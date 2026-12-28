@@ -12,11 +12,12 @@ import {
   scheduledRounds,
 } from '@leyyo/core';
 import { outboxes } from './outboxes.ts';
+import { FQN } from './leyyo/namespace.ts';
 
 /** The longest the drain waits for the relays' running rounds. */
 const DRAIN_MS = 30_000;
 
-const log = logger.named('leyyo.outbox.OutboxHost');
+const log = logger.named(FQN.of('OutboxHost'));
 
 /** The name of the round of the relays in `scheduledRounds` of `@leyyo/core`. */
 const ROUND = 'leyyo.outbox.relays';

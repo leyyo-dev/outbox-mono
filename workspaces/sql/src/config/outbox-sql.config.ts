@@ -1,5 +1,5 @@
 import { Config, Field } from '@leyyo/core';
-import { FQN } from '../namespace.ts';
+import { FQN } from '../leyyo/namespace.ts';
 
 /**
  * Where the SQL outboxes of the application keep their rows (`OUTBOX_SQL_*`), read on the first

@@ -1,6 +1,6 @@
 {
   "name": "@leyyo/outbox",
-  "version": "2.0.16",
+  "version": "2.0.17",
   "description": "The outbox of the Leyyo platform: messages written in the transaction of the business data and sent after the commit by a relay, to a broker, a queue or a target of its own",
   "keywords": [
     "leyyo",
@@ -58,7 +58,7 @@
   },
   "peerDependencies": {
     "@leyyo/broker": "^2.0.87",
-    "@leyyo/core": "^2.0.185",
+    "@leyyo/core": "^2.0.317",
     "@leyyo/http": "^2.0.52",
     "@leyyo/queue": "^2.0.90",
     "@leyyo/util-retry": "^2.0.13",
@@ -66,7 +66,7 @@
   },
   "devDependencies": {
     "@leyyo/broker": "^2.0.87",
-    "@leyyo/core": "^2.0.185",
+    "@leyyo/core": "^2.0.317",
     "@leyyo/http": "^2.0.52",
     "@leyyo/outbox-testing": "*",
     "@leyyo/protect": "^2.0.20",
