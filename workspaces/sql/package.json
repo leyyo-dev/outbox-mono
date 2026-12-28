@@ -1,6 +1,6 @@
 {
   "name": "@leyyo/outbox-sql",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "description": "The outbox of the Leyyo platform on a SQL connection of @leyyo/sql: PostgreSQL, MySQL, SQLite, SQL Server, Oracle and Spanner, written in the caller's transaction",
   "keywords": [
     "leyyo",
@@ -46,7 +46,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "rimraf dist && tsc -p tsconfig.build.json && node -e \"const fs=require('node:fs');fs.existsSync('src/assets')&&fs.cpSync('src/assets','dist/assets',{recursive:true})\" && leyyo-build manifest",
+    "build": "leyyo build",
     "test": "vitest run",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
@@ -62,23 +62,23 @@
     "x:type": "tsc --noEmit"
   },
   "peerDependencies": {
-    "@leyyo/core": "^2.0.317",
+    "@leyyo/core": "^2.0.321",
     "@leyyo/outbox": "^2.0.16",
-    "@leyyo/sql": "^2.0.41"
+    "@leyyo/sql": "^2.0.62"
   },
   "devDependencies": {
-    "@leyyo/broker": "^2.0.67",
-    "@leyyo/core": "^2.0.317",
-    "@leyyo/newsql-spanner": "^2.0.31",
+    "@leyyo/broker": "^2.0.114",
+    "@leyyo/core": "^2.0.321",
+    "@leyyo/newsql-spanner": "^2.0.39",
     "@leyyo/outbox": "*",
     "@leyyo/outbox-testing": "*",
-    "@leyyo/sql": "^2.0.41",
-    "@leyyo/sql-mssql": "^2.0.31",
-    "@leyyo/sql-mysql": "^2.0.27",
-    "@leyyo/sql-oracle": "^2.0.33",
-    "@leyyo/sql-postgres": "^2.0.33",
-    "@leyyo/sql-sqlite": "^2.0.26",
+    "@leyyo/sql": "^2.0.62",
+    "@leyyo/sql-mssql": "^2.0.39",
+    "@leyyo/sql-mysql": "^2.0.38",
+    "@leyyo/sql-oracle": "^2.0.42",
+    "@leyyo/sql-postgres": "^2.0.44",
+    "@leyyo/sql-sqlite": "^2.0.40",
     "@leyyo/test": "^2.0.36",
-    "@leyyo/util-retry": "^2.0.13"
+    "@leyyo/util-retry": "^2.0.15"
   }
 }

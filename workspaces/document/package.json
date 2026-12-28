@@ -1,6 +1,6 @@
 {
   "name": "@leyyo/outbox-document",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "The outbox of the Leyyo platform on a document store of @leyyo/document: MongoDB, Couchbase, Cosmos DB, DynamoDB, Firestore, written in the caller's transaction",
   "keywords": [
     "leyyo",
@@ -42,7 +42,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "rimraf dist && tsc -p tsconfig.build.json && node -e \"const fs=require('node:fs');fs.existsSync('src/assets')&&fs.cpSync('src/assets','dist/assets',{recursive:true})\" && leyyo-build manifest",
+    "build": "leyyo build",
     "test": "vitest run",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
@@ -58,13 +58,13 @@
     "x:type": "tsc --noEmit"
   },
   "peerDependencies": {
-    "@leyyo/core": "^2.0.317",
-    "@leyyo/document": "^2.0.50",
+    "@leyyo/core": "^2.0.321",
+    "@leyyo/document": "^2.0.59",
     "@leyyo/outbox": "^2.0.16"
   },
   "devDependencies": {
-    "@leyyo/core": "^2.0.317",
-    "@leyyo/document": "^2.0.50",
+    "@leyyo/core": "^2.0.321",
+    "@leyyo/document": "^2.0.59",
     "@leyyo/outbox": "*",
     "@leyyo/outbox-testing": "*",
     "@leyyo/test": "^2.0.36"
