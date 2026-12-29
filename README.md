@@ -18,6 +18,8 @@
 <!-- banner:end -->
 <!-- prettier-ignore-end -->
 
+_An outbox that stores messages in a transaction and delivers them after it commits._
+
 <!-- prettier-ignore-start -->
 <!-- banner:start -->
 ```text
