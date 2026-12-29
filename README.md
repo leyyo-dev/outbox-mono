@@ -44,15 +44,12 @@ The outbox of the Leyyo platform: a message written in the transaction of the bu
 
 Workspaces (each versions on its own; base and testing stable, the SQL and document stores experimental drivers):
 
-- `workspaces/base`: `@leyyo/outbox`, the base package: `outboxes`, the relay, the targets (broker,
-  queue), the memory outbox and the store contract (`x-be-component`).
-- `workspaces/testing`: `@leyyo/outbox-testing`, the shared store tests on Vitest
-  (`outboxStoreSuite`), a dev dependency of tests only (`x-be-component`).
-- `workspaces/sql`: `@leyyo/outbox-sql`, the store on a connection of `@leyyo/sql`: PostgreSQL,
-  MySQL, SQLite, SQL Server, Oracle, Spanner (`x-be-component`).
-- `workspaces/document`: `@leyyo/outbox-document`, the store on a document store of
-  `@leyyo/document` with transactions: MongoDB, Couchbase, Cosmos DB, DynamoDB, Firestore
-  (`x-be-component`).
+| Workspace                                                                          | Package                                                                          | What it is                                                                                                                                   |
+| ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| [base](https://github.com/leyyo-dev/outbox-mono/tree/main/workspaces/base)         | [`@leyyo/outbox`](https://www.npmjs.com/package/@leyyo/outbox)                   | the base package: `outboxes`, the relay, the targets (broker, queue), the memory outbox and the store contract (`x-be-component`).           |
+| [testing](https://github.com/leyyo-dev/outbox-mono/tree/main/workspaces/testing)   | [`@leyyo/outbox-testing`](https://www.npmjs.com/package/@leyyo/outbox-testing)   | the shared store tests on Vitest (`outboxStoreSuite`), a dev dependency of tests only (`x-be-component`).                                    |
+| [sql](https://github.com/leyyo-dev/outbox-mono/tree/main/workspaces/sql)           | [`@leyyo/outbox-sql`](https://www.npmjs.com/package/@leyyo/outbox-sql)           | the store on a connection of `@leyyo/sql`: PostgreSQL, MySQL, SQLite, SQL Server, Oracle, Spanner (`x-be-component`).                        |
+| [document](https://github.com/leyyo-dev/outbox-mono/tree/main/workspaces/document) | [`@leyyo/outbox-document`](https://www.npmjs.com/package/@leyyo/outbox-document) | the store on a document store of `@leyyo/document` with transactions: MongoDB, Couchbase, Cosmos DB, DynamoDB, Firestore (`x-be-component`). |
 
 The design is in [docs/design.md](docs/design.md).
 
